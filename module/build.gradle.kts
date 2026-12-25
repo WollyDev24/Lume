@@ -28,8 +28,21 @@ android {
         }
     }
 
+    flavorDimensions += "mode"
+    productFlavors {
+        create("root") {
+            dimension = "mode"
+            buildConfigField("boolean", "IS_NONROOT", "false")
+        }
+        create("nonroot") {
+            dimension = "mode"
+            buildConfigField("boolean", "IS_NONROOT", "true")
+        }
+    }
+
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

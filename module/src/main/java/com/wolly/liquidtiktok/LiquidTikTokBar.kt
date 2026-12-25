@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -159,10 +161,12 @@ fun LiquidTikTokBar(
     config: () -> LiquidConfig = { LiquidConfig() },
     inboxBadge: () -> String? = { null },
     friendsBadge: () -> String? = { null },
+    isVertical: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val dark = isDarkTheme()
     val cfg = config()
+    val vertical = isVertical()
     val currentView = LocalView.current
 
     val contentColor = if (dark) Color.White else Color(0xFF1A1A1A)
@@ -197,6 +201,310 @@ fun LiquidTikTokBar(
                     motionRefractionAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 400f))
                 }
             }
+    }
+
+    if (vertical) {
+        BoxWithConstraints(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(8.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            val density = LocalDensity.current
+            val totalHeight = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val verticalPad = 4.dp
+            val verticalPadPx = with(density) { verticalPad.toPx() }
+            val tabHeight = ((totalHeight - verticalPadPx * 2f) / tabsCount).coerceAtLeast(1f)
+
+            // 1. Gesture detector spanning the vertical capsule: 1:1 vertical sliding & taps
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .pointerInput(tabHeight) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            currentView.parent?.requestDisallowInterceptTouchEvent(true)
+
+                            val startY = down.position.y
+                            val initialVal = valueAnim.value
+                            var isDragging = false
+                            var lastHapticTab = initialVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                            val touchSlop = viewConfiguration.touchSlop
+
+                            animationScope.launch {
+                                launch { pressProgressAnim.animateTo(1f, spring(1f, 800f)) }
+                                launch { scaleAnim.animateTo(1.08f, spring(0.7f, 500f)) }
+                            }
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    break
+                                }
+
+                                val dy = change.position.y - startY
+                                if (!isDragging && abs(dy) > touchSlop) {
+                                    isDragging = true
+                                    animationScope.launch {
+                                        motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
+                                    }
+                                }
+
+                                if (isDragging) {
+                                    change.consume()
+                                    val delta = dy / tabHeight
+                                    val nextVal = (initialVal + delta).fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                                    val hoveredTab = nextVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                                    if (hoveredTab != lastHapticTab) {
+                                        lastHapticTab = hoveredTab
+                                        if (config().hapticFeedback) {
+                                            currentView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        }
+                                    }
+                                    animationScope.launch {
+                                        valueAnim.snapTo(nextVal)
+                                    }
+                                }
+                            }
+
+                            currentView.parent?.requestDisallowInterceptTouchEvent(false)
+
+                            val targetIndex = if (isDragging) {
+                                valueAnim.value.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                            } else {
+                                val tapY = (startY - verticalPadPx).coerceAtLeast(0f)
+                                (tapY / tabHeight).toInt().fastCoerceIn(0, tabsCount - 1)
+                            }
+
+                            val isMovingToOtherTab = (targetIndex != currentIndex)
+                            val wasMovingOrDragging = isDragging || isMovingToOtherTab
+                            if (!isDragging && isMovingToOtherTab && config().hapticFeedback) {
+                                currentView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                            }
+
+                            currentIndex = targetIndex
+                            animationScope.launch {
+                                launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
+                                launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
+                                if (wasMovingOrDragging) {
+                                    launch {
+                                        if (motionRefractionAnim.value < 0.5f) {
+                                            motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
+                                        }
+                                    }
+                                    launch {
+                                        valueAnim.animateTo(targetIndex.toFloat(), springSpec)
+                                        motionRefractionAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 400f))
+                                    }
+                                } else {
+                                    launch { valueAnim.animateTo(targetIndex.toFloat(), springSpec) }
+                                    launch { motionRefractionAnim.animateTo(0f, spring(1f, 800f)) }
+                                }
+                            }
+                            onTabSelected(targetIndex)
+                        }
+                    }
+            )
+
+            val containerBackdrop = externalBackdrop ?: remember(backgroundSnapshot, dark) {
+                SliceBackdrop(backgroundSnapshot, { dark })
+            }
+            val blurredContainerBackdrop = rememberLayerBackdrop()
+            val tabsBackdrop = rememberLayerBackdrop()
+
+            // 2. Vertical base glass capsule
+            Box(
+                Modifier
+                    .drawBackdrop(
+                        backdrop = containerBackdrop,
+                        shape = { Capsule() },
+                        exportedBackdrop = blurredContainerBackdrop,
+                        effects = {
+                            val c = config()
+                            vibrancy()
+                            colorControls(
+                                brightness = if (dark) 0.10f else 0.05f,
+                                saturation = 1.45f
+                            )
+                            if (c.blurRadiusDp > 0.1f) {
+                                blur(c.blurRadiusDp.dp.toPx())
+                            }
+                            if (c.refractionIntensity > 0.01f) {
+                                lens(
+                                    refractionHeight = 24f.dp.toPx() * c.refractionIntensity,
+                                    refractionAmount = 24f.dp.toPx() * c.refractionIntensity,
+                                    depthEffect = true
+                                )
+                            }
+                        },
+                        highlight = {
+                            val progress = pressProgressAnim.value
+                            Highlight.Default.copy(alpha = 0.65f + 0.35f * progress)
+                        },
+                        shadow = { Shadow(alpha = 0.35f, radius = 10f.dp) },
+                        innerShadow = { InnerShadow(radius = 5f.dp, alpha = 0.30f) },
+                        onDrawSurface = { drawRect(containerColor) }
+                    )
+                    .width(60.dp)
+                    .fillMaxHeight()
+            )
+
+            // 2b. Offscreen recorded icons for vertical liquid lens shader
+            Column(
+                Modifier
+                    .layerBackdrop(tabsBackdrop, drawToScreen = false)
+                    .padding(vertical = verticalPad)
+                    .width(60.dp)
+                    .fillMaxHeight(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val currentIcons = if (cfg.useNativeIcons) tabIcons() else emptyList()
+                val avatarBmp = if (cfg.useProfileAvatar) profileAvatar() else null
+                TikTokVerticalTabsContent(
+                    tabIcons = currentIcons,
+                    profileAvatar = avatarBmp,
+                    contentColor = contentColor,
+                    dark = dark,
+                    friendsBadge = friendsBadge(),
+                    inboxBadge = inboxBadge(),
+                    badgeMode = cfg.badgeMode,
+                    badgeIntroSeconds = cfg.badgeIntroSeconds,
+                    tabAlphas = { 1.0f },
+                    tabScales = { 1.0f }
+                )
+            }
+
+            // 3. Sliding vertical liquid lens indicator pill
+            val combinedBackdrop = rememberCombinedBackdrop(blurredContainerBackdrop, tabsBackdrop)
+            Box(
+                Modifier
+                    .padding(horizontal = 4.dp, vertical = verticalPad)
+                    .graphicsLayer {
+                        val currentVal = valueAnim.value
+                        translationY = currentVal * tabHeight
+                        val s = scaleAnim.value
+                        val p = pressProgressAnim.value
+                        val refract = motionRefractionAnim.value
+                        if (cfg.mercuryStretch) {
+                            scaleY = s * (1f + 0.08f * p * refract)
+                            scaleX = s * (1f - 0.04f * p * refract)
+                        } else {
+                            scaleX = s
+                            scaleY = s
+                        }
+                    }
+                    .width(52.dp)
+                    .fillMaxHeight(1f / tabsCount)
+                    .drawBackdrop(
+                        backdrop = combinedBackdrop,
+                        shape = { Capsule() },
+                        effects = {
+                            val c = config()
+                            val progress = pressProgressAnim.value
+                            val refract = motionRefractionAnim.value * c.refractionIntensity
+                            vibrancy()
+                            if (refract > 0.001f) {
+                                lens(
+                                    refractionHeight = 20f.dp.toPx() * refract,
+                                    refractionAmount = 18f.dp.toPx() * refract * (0.85f + 0.35f * progress),
+                                    depthEffect = true,
+                                    chromaticAberration = c.chromaticAberration && (refract > 0.1f)
+                                )
+                            }
+                        },
+                        highlight = {
+                            val progress = pressProgressAnim.value
+                            val refract = motionRefractionAnim.value
+                            Highlight(
+                                width = 0.85f.dp,
+                                blurRadius = 0.45f.dp,
+                                alpha = (0.55f + 0.40f * refract) + 0.05f * progress
+                            )
+                        },
+                        shadow = {
+                            val progress = pressProgressAnim.value
+                            val refract = motionRefractionAnim.value
+                            Shadow(
+                                radius = 8f.dp,
+                                alpha = (0.45f + 0.25f * refract) + 0.10f * progress
+                            )
+                        },
+                        innerShadow = {
+                            val progress = pressProgressAnim.value
+                            val refract = motionRefractionAnim.value
+                            InnerShadow(
+                                radius = 6f.dp,
+                                alpha = (0.35f + 0.25f * refract) + 0.10f * progress
+                            )
+                        },
+                        onDrawSurface = {
+                            val progress = pressProgressAnim.value
+                            val refract = motionRefractionAnim.value
+                            val pillSurface = if (dark) Color.White.copy(0.08f + 0.04f * refract) else Color.White.copy(0.14f + 0.04f * refract)
+                            drawRect(pillSurface, alpha = 1f - progress * 0.30f)
+                        }
+                    )
+            )
+
+            // 4. Crisp icons clipped strictly outside the vertical pill capsule
+            Column(
+                Modifier
+                    .padding(vertical = verticalPad)
+                    .width(60.dp)
+                    .fillMaxHeight()
+                    .drawWithContent {
+                        val currentVal = valueAnim.value
+                        val pillTop = currentVal * tabHeight
+                        val s = scaleAnim.value
+                        val p = pressProgressAnim.value
+                        val refract = motionRefractionAnim.value
+                        val sy = if (cfg.mercuryStretch) s * (1f + 0.08f * p * refract) else s
+                        val sx = if (cfg.mercuryStretch) s * (1f - 0.04f * p * refract) else s
+                        val pillW = 52f.dp.toPx() * sx
+                        val pillH = tabHeight * sy
+                        val pillCenterX = size.width / 2f
+                        val pillCenterY = pillTop + tabHeight / 2f
+                        val r = minOf(pillW, pillH) / 2f
+
+                        val barPath = Path().apply {
+                            addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                        }
+                        val pillPath = Path().apply {
+                            addRoundRect(
+                                RoundRect(
+                                    left = pillCenterX - pillW / 2f,
+                                    top = pillCenterY - pillH / 2f,
+                                    right = pillCenterX + pillW / 2f,
+                                    bottom = pillCenterY + pillH / 2f,
+                                    cornerRadius = CornerRadius(r, r)
+                                )
+                            )
+                        }
+                        val outsidePillPath = Path.combine(PathOperation.Difference, barPath, pillPath)
+                        clipPath(outsidePillPath) {
+                            this@drawWithContent.drawContent()
+                        }
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val currentIcons = if (cfg.useNativeIcons) tabIcons() else emptyList()
+                val avatarBmp = if (cfg.useProfileAvatar) profileAvatar() else null
+                TikTokVerticalTabsContent(
+                    tabIcons = currentIcons,
+                    profileAvatar = avatarBmp,
+                    contentColor = contentColor,
+                    dark = dark,
+                    friendsBadge = friendsBadge(),
+                    inboxBadge = inboxBadge(),
+                    badgeMode = cfg.badgeMode,
+                    badgeIntroSeconds = cfg.badgeIntroSeconds,
+                    tabAlphas = { 0.50f },
+                    tabScales = { 1.0f }
+                )
+            }
+        }
+        return
     }
 
     BoxWithConstraints(
@@ -520,6 +828,107 @@ fun LiquidTikTokBar(
 }
 
 @Composable
+private fun ColumnScope.TikTokVerticalTabsContent(
+    tabIcons: List<Bitmap?>,
+    profileAvatar: Bitmap? = null,
+    contentColor: Color,
+    dark: Boolean,
+    friendsBadge: String?,
+    inboxBadge: String?,
+    badgeMode: Int = LiquidConfig.BADGE_MODE_INTRO_DOT,
+    badgeIntroSeconds: Float = 3.0f,
+    tabAlphas: (index: Int) -> Float,
+    tabScales: (index: Int) -> Float
+) {
+    val homePainter = rememberVectorPainter(TikTokIcons.Home)
+    val friendsPainter = rememberVectorPainter(TikTokIcons.Friends)
+    val inboxPainter = rememberVectorPainter(TikTokIcons.Inbox)
+    val profilePainter = rememberVectorPainter(TikTokIcons.Profile)
+
+    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxSize()) {
+            TikTokNavTab(
+                bitmap = tabIcons.getOrNull(0),
+                fallbackPainter = homePainter,
+                contentColor = contentColor,
+                alpha = tabAlphas(0),
+                scale = tabScales(0),
+                badge = null,
+                badgeMode = badgeMode,
+                badgeIntroSeconds = badgeIntroSeconds,
+                iconSize = 28.dp
+            )
+        }
+    }
+    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxSize()) {
+            TikTokNavTab(
+                bitmap = tabIcons.getOrNull(1),
+                fallbackPainter = friendsPainter,
+                contentColor = contentColor,
+                alpha = tabAlphas(1),
+                scale = tabScales(1),
+                badge = friendsBadge,
+                badgeMode = badgeMode,
+                badgeIntroSeconds = badgeIntroSeconds,
+                iconSize = 28.dp
+            )
+        }
+    }
+    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxSize()) {
+            TikTokCreateTab(
+                bitmap = tabIcons.getOrNull(2),
+                scale = tabScales(2),
+                alpha = (tabAlphas(2) / 0.50f).coerceIn(0f, 1f),
+                dark = dark
+            )
+        }
+    }
+    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxSize()) {
+            TikTokNavTab(
+                bitmap = tabIcons.getOrNull(3),
+                fallbackPainter = inboxPainter,
+                contentColor = contentColor,
+                alpha = tabAlphas(3),
+                scale = tabScales(3),
+                badge = inboxBadge,
+                badgeMode = badgeMode,
+                badgeIntroSeconds = badgeIntroSeconds,
+                iconSize = 28.dp
+            )
+        }
+    }
+    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxSize()) {
+            if (profileAvatar != null && !profileAvatar.isRecycled) {
+                TikTokAvatarTab(
+                    avatar = profileAvatar,
+                    contentColor = contentColor,
+                    alpha = (tabAlphas(4) / 0.50f).coerceIn(0.75f, 1.0f),
+                    scale = tabScales(4),
+                    isActive = tabAlphas(4) >= 0.99f,
+                    iconSize = 28.dp
+                )
+            } else {
+                TikTokNavTab(
+                    bitmap = tabIcons.getOrNull(4),
+                    fallbackPainter = profilePainter,
+                    contentColor = contentColor,
+                    alpha = tabAlphas(4),
+                    scale = tabScales(4),
+                    badge = null,
+                    badgeMode = badgeMode,
+                    badgeIntroSeconds = badgeIntroSeconds,
+                    iconSize = 28.dp
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun RowScope.TikTokTabsContent(
     tabIcons: List<Bitmap?>,
     profileAvatar: Bitmap? = null,
@@ -605,7 +1014,8 @@ private fun RowScope.TikTokAvatarTab(
     contentColor: Color,
     alpha: Float,
     scale: Float,
-    isActive: Boolean
+    isActive: Boolean,
+    iconSize: androidx.compose.ui.unit.Dp = 26.dp
 ) {
     Column(
         Modifier
@@ -616,7 +1026,7 @@ private fun RowScope.TikTokAvatarTab(
     ) {
         Box(
             Modifier
-                .size(26.dp)
+                .size(iconSize)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -648,7 +1058,8 @@ private fun RowScope.TikTokNavTab(
     scale: Float,
     badge: String?,
     badgeMode: Int = LiquidConfig.BADGE_MODE_INTRO_DOT,
-    badgeIntroSeconds: Float = 3.0f
+    badgeIntroSeconds: Float = 3.0f,
+    iconSize: androidx.compose.ui.unit.Dp = 26.dp
 ) {
     val hasNumericBadge = !badge.isNullOrEmpty() && badge != "DOT"
     var introShown by remember { mutableStateOf(false) }
@@ -708,7 +1119,7 @@ private fun RowScope.TikTokNavTab(
                 Box(contentAlignment = Alignment.TopEnd) {
                     Box(
                         Modifier
-                            .size(26.dp)
+                            .size(iconSize)
                             .graphicsLayer {
                                 scaleX = scale
                                 scaleY = scale
@@ -726,7 +1137,7 @@ private fun RowScope.TikTokNavTab(
                         } else {
                             Box(
                                 Modifier
-                                    .size(22.dp)
+                                    .size(iconSize - 4.dp)
                                     .paint(fallbackPainter, colorFilter = ColorFilter.tint(contentColor))
                             )
                         }
@@ -889,12 +1300,17 @@ fun LiquidTikTokTopBar(
 
     val searchPainter = rememberVectorPainter(TikTokIcons.Search)
 
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        contentAlignment = Alignment.CenterStart
+    Box(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
     ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
         val density = LocalDensity.current
         val sidePadPx = with(density) { 16.dp.toPx() }
         val gapPx = with(density) { 10.dp.toPx() }
@@ -1260,6 +1676,7 @@ fun LiquidTikTokTopBar(
                 )
             }
         }
+    }
     }
 }
 

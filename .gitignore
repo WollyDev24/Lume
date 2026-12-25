@@ -7,6 +7,9 @@
 .externalNativeBuild/
 .cxx/
 /.kotlin/
+patches-core/.gradle/
+patches-core/.kotlin/
+patches-core/**/build/
 local.properties
 /local.properties
 
@@ -23,6 +26,8 @@ Thumbs.db
 
 # Binaries / Keystores / Logs
 *.apk
+tools/
+dist/
 *.ap_
 *.aab
 *.dex
@@ -30,3 +35,4 @@ Thumbs.db
 *.keystore
 *.hprof
 *.log
+/989103136935347319.jpg

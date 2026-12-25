@@ -6,8 +6,10 @@ import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +19,8 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.PixelCopy
+import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -51,7 +55,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
+import java.util.WeakHashMap
 
 class ModuleLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
     val lifecycleRegistry = LifecycleRegistry(this)
@@ -72,7 +78,23 @@ class MainHook : IXposedHookLoadPackage {
         const val TAG = "LiquidTikTok"
         private const val COMPOSE_VIEW_TAG = "liquid_tiktok_nav_bar"
         private var activeLifecycleOwner: ModuleLifecycleOwner? = null
+        private var activeMainActivityRef: WeakReference<Activity>? = null
+        private var activeRailSide = 0
         private var activePopupWindow: PopupWindow? = null
+
+        fun getRailSide(activity: Activity): Int {
+            return if (activeMainActivityRef?.get() === activity) activeRailSide else 0
+        }
+        private var activeTopPopupWindow: PopupWindow? = null
+        private var activeSeekPopupWindow: PopupWindow? = null
+        private var activeMainDecorView: WeakReference<View>? = null
+        private val stoppedActivities = java.util.Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
+        private val focusedAppActivities = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(WeakHashMap<Activity, Boolean>()))
+        private val focusedAppDialogs = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(WeakHashMap<android.app.Dialog, Boolean>()))
+        private var appWindowHooksInstalled = false
+        private var wmgResolved = false
+        private var wmgInstance: Any? = null
+        private var wmgViewsField: java.lang.reflect.Field? = null
         private val configState = mutableStateOf(LiquidConfig())
         private var configObserver: ContentObserver? = null
         private val xprefs: XSharedPreferences by lazy {
@@ -81,8 +103,306 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
         private var lastConfigCheckTime = 0L
+        private var attachRetryScheduled = false
+        private var attachRetryCount = 0
+        private var surfaceHooksInstalled = false
+        private val scLock = Any()
+        private val surfaceByControl = WeakHashMap<SurfaceControl, WeakReference<Surface>>()
+        private val childControlByParent = WeakHashMap<SurfaceControl, WeakReference<SurfaceControl>>()
+        private val builderParent = WeakHashMap<Any, WeakReference<SurfaceControl>>()
+        private val loggedChildBindings = java.util.Collections.synchronizedSet(HashSet<Int>())
+        private val loggedSurfaceCopyErrors = java.util.Collections.synchronizedSet(HashSet<Int>())
+
+        private fun installSurfaceControlHooks() {
+            if (surfaceHooksInstalled || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            surfaceHooksInstalled = true
+            try {
+                val ctor = Surface::class.java.getDeclaredConstructor(SurfaceControl::class.java)
+                ctor.isAccessible = true
+                XposedBridge.hookMethod(ctor, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val surface = param.thisObject as? Surface ?: return
+                        val sc = param.args.getOrNull(0) as? SurfaceControl ?: return
+                        synchronized(scLock) {
+                            surfaceByControl[sc] = WeakReference(surface)
+                        }
+                    }
+                })
+                Log.i(TAG, "Hooked Surface(SurfaceControl)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Surface(SurfaceControl): ${t.message}")
+            }
+
+            try {
+                val reparent = SurfaceControl.Transaction::class.java.getDeclaredMethod(
+                    "reparent",
+                    SurfaceControl::class.java,
+                    SurfaceControl::class.java
+                )
+                reparent.isAccessible = true
+                XposedBridge.hookMethod(reparent, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val sc = param.args.getOrNull(0) as? SurfaceControl ?: return
+                        val newParent = param.args.getOrNull(1) as? SurfaceControl
+                        synchronized(scLock) {
+                            if (newParent != null) {
+                                childControlByParent[newParent] = WeakReference(sc)
+                            } else {
+                                val it = childControlByParent.entries.iterator()
+                                while (it.hasNext()) {
+                                    if (it.next().value.get() === sc) {
+                                        it.remove()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                Log.i(TAG, "Hooked SurfaceControl.Transaction.reparent")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Transaction.reparent: ${t.message}")
+            }
+
+            try {
+                val setParent = SurfaceControl.Builder::class.java.getDeclaredMethod(
+                    "setParent",
+                    SurfaceControl::class.java
+                )
+                setParent.isAccessible = true
+                XposedBridge.hookMethod(setParent, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val builder = param.thisObject ?: return
+                        val parent = param.args.getOrNull(0) as? SurfaceControl
+                        synchronized(scLock) {
+                            if (parent != null) {
+                                builderParent[builder] = WeakReference(parent)
+                            } else {
+                                builderParent.remove(builder)
+                            }
+                        }
+                    }
+                })
+                val build = SurfaceControl.Builder::class.java.getDeclaredMethod("build")
+                build.isAccessible = true
+                XposedBridge.hookMethod(build, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val builder = param.thisObject ?: return
+                        val built = param.result as? SurfaceControl ?: return
+                        val parent = synchronized(scLock) {
+                            builderParent[builder]?.get()
+                        } ?: return
+                        synchronized(scLock) {
+                            childControlByParent[parent] = WeakReference(built)
+                        }
+                    }
+                })
+                Log.i(TAG, "Hooked SurfaceControl.Builder setParent/build")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook SurfaceControl.Builder: ${t.message}")
+            }
+        }
+
+        private fun installAppWindowFocusHooks() {
+            if (appWindowHooksInstalled) return
+            appWindowHooksInstalled = true
+
+            try {
+                val actFocus = Activity::class.java.getDeclaredMethod(
+                    "onWindowFocusChanged",
+                    Boolean::class.javaPrimitiveType ?: java.lang.Boolean.TYPE
+                )
+                actFocus.isAccessible = true
+                XposedBridge.hookMethod(actFocus, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val activity = param.thisObject as? Activity ?: return
+                        val hasFocus = param.args.getOrNull(0) as? Boolean ?: false
+                        if (hasFocus) {
+                            focusedAppActivities.add(activity)
+                        } else {
+                            focusedAppActivities.remove(activity)
+                        }
+                        activeMainDecorView?.get()?.let { decor ->
+                            decor.post { decor.invalidate() }
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Activity.onWindowFocusChanged: ${t.message}")
+            }
+
+            try {
+                val actStop = Activity::class.java.getDeclaredMethod("onStop")
+                actStop.isAccessible = true
+                XposedBridge.hookMethod(actStop, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val activity = param.thisObject as? Activity ?: return
+                        focusedAppActivities.remove(activity)
+                    }
+                })
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Activity.onStop: ${t.message}")
+            }
+
+            try {
+                val dlgFocus = android.app.Dialog::class.java.getDeclaredMethod(
+                    "onWindowFocusChanged",
+                    Boolean::class.javaPrimitiveType ?: java.lang.Boolean.TYPE
+                )
+                dlgFocus.isAccessible = true
+                XposedBridge.hookMethod(dlgFocus, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val dialog = param.thisObject as? android.app.Dialog ?: return
+                        val hasFocus = param.args.getOrNull(0) as? Boolean ?: false
+                        if (hasFocus) {
+                            focusedAppDialogs.add(dialog)
+                        } else {
+                            focusedAppDialogs.remove(dialog)
+                        }
+                        activeMainDecorView?.get()?.let { decor ->
+                            decor.post { decor.invalidate() }
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Dialog.onWindowFocusChanged: ${t.message}")
+            }
+
+            try {
+                val dlgDismiss = android.app.Dialog::class.java.getDeclaredMethod("dismiss")
+                dlgDismiss.isAccessible = true
+                XposedBridge.hookMethod(dlgDismiss, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val dialog = param.thisObject as? android.app.Dialog ?: return
+                        focusedAppDialogs.remove(dialog)
+                        activeMainDecorView?.get()?.let { decor ->
+                            decor.post { decor.invalidate() }
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Dialog.dismiss: ${t.message}")
+            }
+        }
+
+        private fun hasOtherFocusedAppWindow(
+            activity: Activity,
+            mainDecor: View,
+            ownPopups: Array<PopupWindow?>
+        ): Boolean {
+            synchronized(focusedAppDialogs) {
+                val it = focusedAppDialogs.iterator()
+                var anyFocused = false
+                while (it.hasNext()) {
+                    val d = it.next()
+                    val stillFocused = try {
+                        d.isShowing && d.window?.decorView?.hasWindowFocus() == true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!stillFocused) {
+                        it.remove()
+                    } else {
+                        anyFocused = true
+                    }
+                }
+                if (anyFocused) return true
+            }
+
+            synchronized(focusedAppActivities) {
+                val it = focusedAppActivities.iterator()
+                var anyOther = false
+                while (it.hasNext()) {
+                    val a = it.next()
+                    val stillFocused = try {
+                        !a.isFinishing && !a.isDestroyed && a.hasWindowFocus()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!stillFocused) {
+                        it.remove()
+                    } else if (a !== activity) {
+                        anyOther = true
+                    }
+                }
+                if (anyOther) return true
+            }
+
+            try {
+                if (!wmgResolved) {
+                    wmgResolved = true
+                    val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+                    val getInstance = wmgClass.getDeclaredMethod("getInstance")
+                    getInstance.isAccessible = true
+                    wmgInstance = getInstance.invoke(null)
+                    val f = wmgClass.getDeclaredField("mViews")
+                    f.isAccessible = true
+                    wmgViewsField = f
+                }
+                val views = wmgViewsField?.get(wmgInstance) as? List<*>
+                if (views != null) {
+                    for (item in views) {
+                        val v = item as? View ?: continue
+                        if (v === mainDecor) continue
+                        var isOwn = false
+                        for (pw in ownPopups) {
+                            if (pw?.contentView?.rootView === v) {
+                                isOwn = true
+                                break
+                            }
+                        }
+                        if (isOwn) continue
+                        if (v.windowVisibility == View.VISIBLE && v.hasWindowFocus()) {
+                            return true
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            return false
+        }
+
+        private fun getActiveVideoSurface(sv: SurfaceView): Surface? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val parentSc = try { sv.surfaceControl } catch (_: Throwable) { null }
+                if (parentSc != null) {
+                    val childPair = synchronized(scLock) {
+                        val childSc = childControlByParent[parentSc]?.get()
+                        val childSurf = if (childSc != null) surfaceByControl[childSc]?.get() else null
+                        if (childSc != null && childSurf != null) Pair(childSc, childSurf) else null
+                    }
+                    if (childPair != null && childPair.second.isValid) {
+                        val key = System.identityHashCode(childPair.first)
+                        if (loggedChildBindings.add(key)) {
+                            Log.i(TAG, "Bound child SurfaceControl video surface: ${childPair.first}")
+                        }
+                        return childPair.second
+                    }
+                }
+            }
+            return try {
+                sv.holder.surface?.takeIf { it.isValid }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun currentConfig(): LiquidConfig = configState.value
+
+        internal fun updateConfigInMemory(config: LiquidConfig) {
+            configState.value = config
+        }
 
         private fun refreshConfig(context: Context? = null, force: Boolean = false) {
+            if (BuildConfig.IS_NONROOT) {
+                if (context != null) {
+                    val local = LiquidConfig.loadLocal(context)
+                    if (configState.value != local) {
+                        configState.value = local
+                        Log.i(TAG, "Loaded embedded local config: $local")
+                    }
+                }
+                return
+            }
             if (context != null) {
                 val remote = LiquidConfig.queryRemote(context.contentResolver)
                 if (remote != null) {
@@ -110,7 +430,8 @@ class MainHook : IXposedHookLoadPackage {
                         badgeMode = xprefs.getInt(LiquidConfig.KEY_BADGE_MODE, LiquidConfig.BADGE_MODE_INTRO_DOT).coerceIn(0, 2),
                         badgeIntroSeconds = xprefs.getFloat(LiquidConfig.KEY_BADGE_INTRO_SECONDS, 3.0f).coerceIn(1.0f, 6.0f),
                         liquidTopBar = xprefs.getBoolean(LiquidConfig.KEY_LIQUID_TOP_BAR, true),
-                        liquidSeekBar = xprefs.getBoolean(LiquidConfig.KEY_LIQUID_SEEK_BAR, true)
+                        liquidSeekBar = xprefs.getBoolean(LiquidConfig.KEY_LIQUID_SEEK_BAR, true),
+                        navBarPosition = xprefs.getInt(LiquidConfig.KEY_NAV_BAR_POSITION, LiquidConfig.NAV_POS_AUTO).coerceIn(0, 3)
                     )
                     if (configState.value != loaded) {
                         configState.value = loaded
@@ -132,6 +453,11 @@ class MainHook : IXposedHookLoadPackage {
         XposedBridge.log("[$TAG] Injected into TikTok ($packageName)!")
         Log.i(TAG, "Injected into TikTok ($packageName)!")
 
+        installSurfaceControlHooks()
+        installAppWindowFocusHooks()
+        SettingsHook.install(lpparam)
+        ProfileSplitHook.install(lpparam)
+
         val mainActivityClass = try {
             lpparam.classLoader.loadClass("com.ss.android.ugc.aweme.main.MainActivity")
         } catch (t: Throwable) {
@@ -145,9 +471,28 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookMethod(onCreateMethod, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
+                    attachRetryCount = 0
+                    attachRetryScheduled = false
                     Log.i(TAG, "MainActivity.onCreate called, scheduling attachLiquidBar")
                     activity.window?.decorView?.post {
                         attachLiquidBar(activity)
+                    }
+                }
+            })
+        }
+
+        val onStartMethod = findMethodInHierarchy(mainActivityClass, "onStart")
+        if (onStartMethod != null) {
+            XposedBridge.hookMethod(onStartMethod, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val activity = param.thisObject as? Activity ?: return
+                    stoppedActivities.remove(activity)
+                    val owner = activeLifecycleOwner
+                    if (owner != null && owner.lifecycleRegistry.currentState == Lifecycle.State.CREATED) {
+                        owner.lifecycleRegistry.currentState = Lifecycle.State.STARTED
+                    }
+                    activity.window?.decorView?.let { decor ->
+                        decor.post { decor.invalidate() }
                     }
                 }
             })
@@ -158,8 +503,10 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookMethod(onResumeMethod, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
+                    stoppedActivities.remove(activity)
                     refreshConfig(activity, force = true)
                     activeLifecycleOwner?.lifecycleRegistry?.currentState = Lifecycle.State.RESUMED
+                    ProfileSplitHook.attach(activity)
                     activity.window?.decorView?.post {
                         attachLiquidBar(activity)
                     }
@@ -176,11 +523,31 @@ class MainHook : IXposedHookLoadPackage {
             })
         }
 
+        val onStopMethod = findMethodInHierarchy(mainActivityClass, "onStop")
+        if (onStopMethod != null) {
+            XposedBridge.hookMethod(onStopMethod, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val activity = param.thisObject as? Activity ?: return
+                    stoppedActivities[activity] = true
+                    try { activePopupWindow?.dismiss() } catch (_: Throwable) {}
+                    try { activeTopPopupWindow?.dismiss() } catch (_: Throwable) {}
+                    try { activeSeekPopupWindow?.dismiss() } catch (_: Throwable) {}
+                    val owner = activeLifecycleOwner
+                    if (owner != null && owner.lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+                        owner.lifecycleRegistry.currentState = Lifecycle.State.CREATED
+                    }
+                }
+            })
+        }
+
         val onDestroyMethod = findMethodInHierarchy(mainActivityClass, "onDestroy")
         if (onDestroyMethod != null) {
             XposedBridge.hookMethod(onDestroyMethod, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity
+                    if (activity != null) {
+                        stoppedActivities.remove(activity)
+                    }
                     configObserver?.let { obs ->
                         try { activity?.contentResolver?.unregisterContentObserver(obs) } catch (_: Throwable) {}
                     }
@@ -189,6 +556,15 @@ class MainHook : IXposedHookLoadPackage {
                         activePopupWindow?.dismiss()
                     } catch (_: Throwable) {}
                     activePopupWindow = null
+                    try {
+                        activeTopPopupWindow?.dismiss()
+                    } catch (_: Throwable) {}
+                    activeTopPopupWindow = null
+                    try {
+                        activeSeekPopupWindow?.dismiss()
+                    } catch (_: Throwable) {}
+                    activeSeekPopupWindow = null
+                    activeMainDecorView = null
                     activeLifecycleOwner?.lifecycleRegistry?.currentState = Lifecycle.State.DESTROYED
                     activeLifecycleOwner = null
                 }
@@ -199,16 +575,79 @@ class MainHook : IXposedHookLoadPackage {
         if (onWindowFocusChangedMethod != null) {
             XposedBridge.hookMethod(onWindowFocusChangedMethod, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    val activity = param.thisObject as? Activity ?: return
                     val hasFocus = param.args.getOrNull(0) as? Boolean ?: false
                     if (hasFocus) {
-                        val activity = param.thisObject as? Activity ?: return
                         refreshConfig(activity, force = true)
                         activity.window?.decorView?.post {
                             attachLiquidBar(activity)
                         }
+                    } else {
+                        activity.window?.decorView?.let { decor ->
+                            decor.post { decor.invalidate() }
+                        }
                     }
                 }
             })
+        }
+    }
+
+    private fun centerBitmapContent(src: Bitmap): Bitmap {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return src
+        val w = src.width
+        val h = src.height
+        val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE) {
+            src.copy(Bitmap.Config.ARGB_8888, false) ?: return src
+        } else {
+            src
+        }
+        return try {
+            val pixels = IntArray(w * h)
+            readable.getPixels(pixels, 0, w, 0, 0, w, h)
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    val alpha = (pixels[row + x] ushr 24) and 0xFF
+                    if (alpha > 16) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            if (maxX < minX || maxY < minY) {
+                src
+            } else {
+                val cx = (minX + maxX) / 2f
+                val cy = (minY + maxY) / 2f
+                val dx = (w / 2f) - cx
+                val dy = (h / 2f) - cy
+                if (kotlin.math.abs(dx) <= 1f && kotlin.math.abs(dy) <= 1f) {
+                    src
+                } else {
+                    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    out.density = readable.density
+                    val canvas = android.graphics.Canvas(out)
+                    canvas.drawBitmap(
+                        readable,
+                        Rect(0, 0, w, h),
+                        RectF(dx, dy, dx + w, dy + h),
+                        null
+                    )
+                    out
+                }
+            }
+        } catch (_: Throwable) {
+            src
+        } finally {
+            if (readable !== src) {
+                readable.recycle()
+            }
         }
     }
 
@@ -253,7 +692,7 @@ class MainHook : IXposedHookLoadPackage {
                 Log.i(TAG, "LiquidTikTok disabled in module settings")
                 return
             }
-            if (configObserver == null) {
+            if (!BuildConfig.IS_NONROOT && configObserver == null) {
                 val obs = object : ContentObserver(Handler(Looper.getMainLooper())) {
                     override fun onChange(selfChange: Boolean) {
                         refreshConfig(activity, force = true)
@@ -278,6 +717,8 @@ class MainHook : IXposedHookLoadPackage {
             val oqlId = getId("oql")
             val oxrId = getId("oxr")
             val cphId = getId("cph")
+            val e8pId = getId("e8p")
+            val vsbIdEarly = getId("video_seek_bar")
             var hasDumpedTabIcons = false
 
             fun hasDescendantText(v: View, target: String): Boolean {
@@ -292,16 +733,34 @@ class MainHook : IXposedHookLoadPackage {
             }
 
             fun isValidBottomBar(v: ViewGroup, allowUnlaidOut: Boolean = false): Boolean {
+                if (v !is LinearLayout || v.orientation != LinearLayout.HORIZONTAL) return false
                 if (v.childCount != 5) return false
+                if (v.parent is android.widget.HorizontalScrollView) return false
+                if (v.findViewById<View>(android.R.id.tabs) != null ||
+                    v.findViewById<View>(android.R.id.tabcontent) != null ||
+                    (vsbIdEarly != 0 && v.findViewById<View>(vsbIdEarly) != null)
+                ) {
+                    return false
+                }
+                if (v.height > 280) return false
                 val c0 = v.getChildAt(0)
                 val c4 = v.getChildAt(4)
-                if (hasDescendantText(c0, "Home") || hasDescendantText(c4, "Profile")) return true
-                if (v !is android.widget.LinearLayout) return false
+                val matchesLabels = hasDescendantText(c0, "Home") || hasDescendantText(c4, "Profile")
+                if (!matchesLabels) return false
                 if (allowUnlaidOut && v.height == 0) return true
-                return v.height in 60..280 && v.width >= decorView.width / 2
+                if (v.height !in 60..280 || v.width < decorView.width / 2) return false
+                if (decorView.height > 0) {
+                    val loc = IntArray(2)
+                    v.getLocationOnScreen(loc)
+                    if (loc[1] < decorView.height / 2) return false
+                }
+                return true
             }
 
             fun findBottomBarStructural(root: View): ViewGroup? {
+                if (root.javaClass.name.contains("RecyclerView") || root.javaClass.superclass?.name?.contains("RecyclerView") == true) {
+                    return null
+                }
                 if (root is ViewGroup && isValidBottomBar(root, allowUnlaidOut = false)) {
                     return root
                 }
@@ -328,9 +787,24 @@ class MainHook : IXposedHookLoadPackage {
             val container = oqqView ?: (originalBar?.parent as? ViewGroup)
 
             if (originalBar == null || container == null) {
-                Log.d(TAG, "attachLiquidBar: container ($container) or originalBar ($originalBar) not ready yet")
+                Log.d(TAG, "attachLiquidBar: container ($container) or originalBar ($originalBar) not ready yet (retry=$attachRetryCount)")
+                if (!attachRetryScheduled && attachRetryCount < 25 && !activity.isFinishing && !activity.isDestroyed) {
+                    attachRetryScheduled = true
+                    attachRetryCount++
+                    decorView.postDelayed({
+                        attachRetryScheduled = false
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            attachLiquidBar(activity)
+                        }
+                    }, 400L)
+                }
                 return
             }
+            attachRetryCount = 0
+            attachRetryScheduled = false
+            val origBarEntry = try { res.getResourceEntryName(originalBar.id) } catch (_: Throwable) { "${originalBar.id}" }
+            val containerEntry = try { res.getResourceEntryName(container.id) } catch (_: Throwable) { "${container.id}" }
+            Log.i(TAG, "Matched bottom bar: $origBarEntry (${originalBar.javaClass.simpleName}, ${originalBar.width}x${originalBar.height}), container: $containerEntry (${container.javaClass.simpleName}, ${container.width}x${container.height})")
 
             for (i in 0 until originalBar.childCount) {
                 val child = originalBar.getChildAt(i)
@@ -361,7 +835,7 @@ class MainHook : IXposedHookLoadPackage {
 
             // Helper to dynamically get the original TikTok tab view by index
             fun getOriginalTab(index: Int): View? {
-                val bar = findOriginalBar() ?: originalBar
+                val bar = if (originalBar.isAttachedToWindow) originalBar else (findOriginalBar() ?: originalBar)
                 if (bar != null && index in 0 until bar.childCount) {
                     return bar.getChildAt(index)
                 }
@@ -385,6 +859,7 @@ class MainHook : IXposedHookLoadPackage {
             var lastAvatarDrawable: Drawable? = null
             var lastAvatarCheckTime = 0L
             val bq4Id = getId("bq4")
+            val dvId = getId("d_v")
             val lastDrawables = arrayOfNulls<Drawable>(5)
             val lastSelected = BooleanArray(5)
             var activeComposeView: View? = null
@@ -392,11 +867,16 @@ class MainHook : IXposedHookLoadPackage {
             var lastPopupX = Int.MIN_VALUE
             var lastPopupY = Int.MIN_VALUE
             var lastPopupW = -1
-            val barHeightPx = (58f * activity.resources.displayMetrics.density).toInt()
+            var lastPopupH = -1
+            val densityInit = activity.resources.displayMetrics.density
+            val barHeightPx = (58f * densityInit).toInt()
+            val railWidthPx = (76f * densityInit).toInt()
+            val railHeightPx = (324f * densityInit).toInt()
+            val isVerticalBarState = mutableStateOf(false)
 
             val topTabTitles = mutableStateOf<List<String>>(emptyList())
             val selectedTopTabIndex = mutableIntStateOf(0)
-            val topBackgroundSnapshot = mutableStateOf<Bitmap?>(null)
+            val topBackgroundSnapshot = mutableStateOf<Bitmap?>(null, neverEqualPolicy())
             var topComposeView: View? = null
             var topPopupWindow: PopupWindow? = null
             var lastTopPopupX = Int.MIN_VALUE
@@ -413,7 +893,7 @@ class MainHook : IXposedHookLoadPackage {
             var isTopCopying = false
 
             val seekProgressState = androidx.compose.runtime.mutableFloatStateOf(0f)
-            val seekBackgroundSnapshot = mutableStateOf<Bitmap?>(null)
+            val seekBackgroundSnapshot = mutableStateOf<Bitmap?>(null, neverEqualPolicy())
             var seekComposeView: View? = null
             var seekPopupWindow: PopupWindow? = null
             var lastSeekPopupX = Int.MIN_VALUE
@@ -448,6 +928,7 @@ class MainHook : IXposedHookLoadPackage {
             val vpcId = getId("viewpager_container")
             val yj_Id = getId("yj_")
             val dw4Id = getId("dw4")
+            val e8jId = getId("e8j")
             val xt7Id = getId("xt7")
             val cj3Id = getId("cj3")
             val cpbId = getId("cpb")
@@ -491,12 +972,61 @@ class MainHook : IXposedHookLoadPackage {
 
             // Permanently hide original bar, its children, and divider line on every frame,
             // synchronize selected tab index, and hide compose bar when camera is active
+            // Permanently block touches on original bar once (not on every pre-draw frame)
+            originalBar.setOnTouchListener { _, _ -> true }
+
             var preDrawCount = 0
+            var lastSpacerCheckTime = 0L
+            var lastSpacerTabIndex = -1
+            var cachedVa8: View? = null
+            var lastVa8LookupTime = 0L
+            var cachedWrapper: View? = null
+            var lastWrapperLookupTime = 0L
+            var cachedVpc: ViewGroup? = null
+            var lastVpcLookupTime = 0L
+            var cachedVsb: View? = null
+            var lastVsbLookupTime = 0L
+            var cachedSearchBtn: View? = null
+            var lastSearchLookupTime = 0L
+            var lastWidgetCheckTime = 0L
+            var lastWidgetTabIndex = -1
+            val spacerIds = intArrayOf(dw4Id, e8jId, xt7Id, cj3Id, cpbId, wxzId, ctnId).filter { it != 0 }.toIntArray()
+            val rvClassCache = WeakHashMap<Class<*>, Boolean>()
+            fun isRecyclerViewClass(v: View): Boolean {
+                val cls = v.javaClass
+                rvClassCache[cls]?.let { return it }
+                var cur: Class<*>? = cls
+                var matched = false
+                while (cur != null && cur != Any::class.java) {
+                    if (cur.name.contains("RecyclerView")) {
+                        matched = true
+                        break
+                    }
+                    cur = cur.superclass
+                }
+                rvClassCache[cls] = matched
+                return matched
+            }
             val preDrawHider = ViewTreeObserver.OnPreDrawListener {
                 preDrawCount++
+                val nowPreDraw = SystemClock.uptimeMillis()
+                val curTabIdx = selectedTabIndex.intValue
+                val isVideoFeedTab = curTabIdx == 0 || curTabIdx == 1
                 // 1. Sync PopupWindow visibility & exact position with container, original bar, camera, and overlays
-                val bar = findOriginalBar() ?: originalBar
-                val va8 = if (va8Id != 0) decorView.findViewById<View>(va8Id) else null
+                val bar = if (originalBar.isAttachedToWindow) originalBar else (findOriginalBar() ?: originalBar)
+                val va8 = if (va8Id != 0) {
+                    val existing = cachedVa8
+                    if (existing != null && existing.isAttachedToWindow) {
+                        existing
+                    } else if (nowPreDraw - lastVa8LookupTime >= 500L) {
+                        lastVa8LookupTime = nowPreDraw
+                        decorView.findViewById<View>(va8Id).also { cachedVa8 = it }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
                 val isVa8Ancestor = if (va8 != null) {
                     var p: ViewParent? = originalBar.parent
                     var found = false
@@ -514,9 +1044,32 @@ class MainHook : IXposedHookLoadPackage {
 
                 val cLoc = IntArray(2)
                 container.getLocationOnScreen(cLoc)
-                val targetW = container.width
-                val targetX = cLoc[0]
-                val targetY = cLoc[1] + container.height - container.paddingBottom - barHeightPx
+                val densityPre = activity.resources.displayMetrics.density
+                val navPos = configState.value.navBarPosition
+                val isSideRail = when (navPos) {
+                    LiquidConfig.NAV_POS_LEFT, LiquidConfig.NAV_POS_RIGHT -> true
+                    LiquidConfig.NAV_POS_BOTTOM -> false
+                    else -> container.width >= (600f * densityPre).toInt() && container.width > container.height
+                }
+                if (isVerticalBarState.value != isSideRail) {
+                    isVerticalBarState.value = isSideRail
+                    Log.i(TAG, "Switched Liquid Glass nav bar layout: ${if (isSideRail) "vertical side rail" else "horizontal bottom bar"} (container=${container.width}x${container.height}, mode=$navPos)")
+                }
+                activeRailSide = if (!isSideRail) 0 else if (navPos == LiquidConfig.NAV_POS_RIGHT) 2 else 1
+                val targetW = if (isSideRail) railWidthPx else container.width
+                val targetH = if (isSideRail) railHeightPx else barHeightPx
+                val sideMarginPx = (8f * densityPre).toInt()
+                val targetX = if (isSideRail) {
+                    if (navPos == LiquidConfig.NAV_POS_RIGHT) cLoc[0] + container.width - railWidthPx - sideMarginPx
+                    else cLoc[0] + sideMarginPx
+                } else {
+                    cLoc[0]
+                }
+                val targetY = if (isSideRail) {
+                    cLoc[1] + ((container.height - railHeightPx) / 2).coerceAtLeast(0)
+                } else {
+                    cLoc[1] + container.height - container.paddingBottom - barHeightPx
+                }
 
                 // Check if any visible overlay (Comments sheet, Story/Gallery picker, sub-pages) is drawn above container at the bottom bar area
                 var isOccluded = false
@@ -527,12 +1080,13 @@ class MainHook : IXposedHookLoadPackage {
                         if (v.visibility != View.VISIBLE || v.alpha <= 0.05f || v.width <= 0 || v.height <= 0 || v.id == vsbId) {
                             return false
                         }
+                        if (isRecyclerViewClass(v)) return false
                         v.getLocationOnScreen(sibLoc)
                         val l = sibLoc[0]
                         val t = sibLoc[1]
                         val r = l + v.width
                         val b = t + v.height
-                        if (r <= targetX || l >= targetX + targetW || b <= targetY || t >= targetY + barHeightPx) {
+                        if (r <= targetX || l >= targetX + targetW || b <= targetY || t >= targetY + targetH) {
                             return false
                         }
                         val bg = v.background
@@ -571,10 +1125,17 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
 
-                val shouldShowBar = container.isShown && !isCameraActive && !isOriginalBarHidden && !isOccluded &&
-                    activity.hasWindowFocus() && !activity.isFinishing && !activity.isDestroyed
+                val isStopped = stoppedActivities[activity] == true
+                val otherAppWindowFocused = if (activity.hasWindowFocus()) {
+                    false
+                } else {
+                    hasOtherFocusedAppWindow(activity, decorView, arrayOf(popupWindow, topPopupWindow, seekPopupWindow))
+                }
+                val shouldShowBar = container.isShown && decorView.windowVisibility == View.VISIBLE && !isStopped &&
+                    !isCameraActive && !isOriginalBarHidden && !isOccluded && !otherAppWindowFocused &&
+                    !activity.isFinishing && !activity.isDestroyed
                 if (!shouldShowBar && preDrawCount % 60 == 1) {
-                    Log.i(TAG, "HideBar: shown=${container.isShown} cam=$isCameraActive origHidden=$isOriginalBarHidden(vis=${bar?.visibility},ty=${bar?.translationY},cty=${container.translationY},ca=${container.alpha}) occluded=$isOccluded[$occluderInfo] focus=${activity.hasWindowFocus()}")
+                    Log.i(TAG, "HideBar: shown=${container.isShown} winVis=${decorView.windowVisibility} stopped=$isStopped cam=$isCameraActive origHidden=$isOriginalBarHidden(vis=${bar?.visibility},ty=${bar?.translationY},cty=${container.translationY},ca=${container.alpha}) occluded=$isOccluded[$occluderInfo] otherAppFocus=$otherAppWindowFocused focus=${activity.hasWindowFocus()}")
                 }
                 val pw = popupWindow
                 if (pw != null) {
@@ -593,29 +1154,36 @@ class MainHook : IXposedHookLoadPackage {
                             if (!pw.isShowing) {
                                 try {
                                     pw.width = targetW
-                                    pw.height = barHeightPx
+                                    pw.height = targetH
                                     pw.showAtLocation(decorView, Gravity.TOP or Gravity.START, targetX, targetY)
                                     lastPopupX = targetX
                                     lastPopupY = targetY
                                     lastPopupW = targetW
+                                    lastPopupH = targetH
                                 } catch (t: Throwable) {
                                     Log.e(TAG, "Failed to show PopupWindow", t)
                                 }
-                            } else if (targetX != lastPopupX || targetY != lastPopupY || targetW != lastPopupW) {
+                            } else if (targetX != lastPopupX || targetY != lastPopupY || targetW != lastPopupW || targetH != lastPopupH) {
                                 try {
-                                    pw.update(targetX, targetY, targetW, barHeightPx)
+                                    pw.update(targetX, targetY, targetW, targetH)
                                     lastPopupX = targetX
                                     lastPopupY = targetY
                                     lastPopupW = targetW
+                                    lastPopupH = targetH
                                 } catch (_: Throwable) {}
                             }
                         }
                     }
                 }
 
-                // 2. Keep video wrapper expanded to full height so video flows behind navbar
-                if (wrapperId != 0) {
-                    val wrapper = decorView.findViewById<View>(wrapperId)
+                // 2. Keep video wrapper expanded to full height (video tabs only, cached)
+                if (isVideoFeedTab && wrapperId != 0) {
+                    val wrapper = cachedWrapper?.takeIf { it.isAttachedToWindow } ?: run {
+                        if (nowPreDraw - lastWrapperLookupTime >= 250L) {
+                            lastWrapperLookupTime = nowPreDraw
+                            decorView.findViewById<View>(wrapperId).also { cachedWrapper = it }
+                        } else null
+                    }
                     if (wrapper != null) {
                         val parent = wrapper.parent as? View
                         val targetHeight = parent?.height ?: 0
@@ -632,78 +1200,78 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
 
-                // 3. Remove bottom spacer inside viewpager_container so video wrapper fills 100% height
-                val vpc = if (vpcId != 0) decorView.findViewById<ViewGroup>(vpcId) else null
-                if (vpc != null && vpc.childCount >= 4) {
-                    val child3 = vpc.getChildAt(3)
-                    if (child3 != null) {
-                        child3.visibility = View.GONE
-                        val clp = child3.layoutParams
-                        if (clp != null) {
+                // 3. Remove bottom spacer inside viewpager_container (video tabs only, cached)
+                val vpc = if (isVideoFeedTab && vpcId != 0) {
+                    cachedVpc?.takeIf { it.isAttachedToWindow } ?: run {
+                        if (nowPreDraw - lastVpcLookupTime >= 250L) {
+                            lastVpcLookupTime = nowPreDraw
+                            decorView.findViewById<ViewGroup>(vpcId).also { cachedVpc = it }
+                        } else null
+                    }
+                } else null
+                if (vpc != null && vpc.childCount >= 3) {
+                    val lastIdx = vpc.childCount - 1
+                    val lastChild = vpc.getChildAt(lastIdx)
+                    if (lastChild != null && lastChild !is ViewGroup && lastChild !is TextView && lastChild !is ImageView) {
+                        if (lastChild.visibility != View.GONE) lastChild.visibility = View.GONE
+                        val clp = lastChild.layoutParams
+                        if (clp != null && clp.height != 0) {
                             clp.height = 0
-                            child3.layoutParams = clp
+                            lastChild.layoutParams = clp
                         }
-                        vpc.removeView(child3)
-                        vpc.requestLayout()
-                        Log.i(TAG, "Removed child 3 spacer from vpc and requested layout")
+                        if (vpc.childCount >= 4) {
+                            vpc.removeView(lastChild)
+                            vpc.requestLayout()
+                            Log.i(TAG, "Removed child $lastIdx spacer from vpc and requested layout")
+                        }
                     }
                 }
 
-                // 4. Collapse bottom spacers dw4 and xt7 across all tabs (Home + Friends) so content flows to screen bottom
+                // 4. Consolidated & throttled bottom spacer collapse across all tabs (single pass, skips RecyclerView subtrees)
                 val decorW = decorView.width
                 val decorH = decorView.height
-                val spacerLoc = IntArray(2)
-                fun isSpacerLike(v: View): Boolean {
-                    if (v is ViewGroup && v.childCount > 0) return false
-                    if (v is TextView || v is ImageView) return false
-                    if (v.height !in 40..320) return false
-                    if (decorW > 0 && v.width in 1 until decorW / 2) return false
-                    if (decorH > 0) {
-                        v.getLocationOnScreen(spacerLoc)
-                        if (spacerLoc[1] < decorH - 360) return false
-                    }
-                    return true
-                }
-                fun collapseAllById(root: View, targetId: Int) {
-                    if (targetId == 0) return
-                    if (root.id == targetId && isSpacerLike(root)) {
-                        if (root.visibility != View.GONE) root.visibility = View.GONE
-                        val lp = root.layoutParams
-                        if (lp != null && lp.height != 0) {
-                            lp.height = 0
-                            root.layoutParams = lp
-                        }
-                    }
-                    if (root is ViewGroup) {
-                        for (ci in 0 until root.childCount) {
-                            collapseAllById(root.getChildAt(ci), targetId)
-                        }
-                    }
-                }
-                collapseAllById(decorView, dw4Id)
-                collapseAllById(decorView, xt7Id)
-                if (wrapperId != 0) {
-                    val wrapper = decorView.findViewById<ViewGroup>(wrapperId)
-                    if (wrapper != null) {
-                        // Reset any excessive padding on top_widget_container
-                        if (topWidgetId != 0) {
+                val nowSpacer = SystemClock.uptimeMillis()
+                val shouldCheckSpacers = (nowSpacer - lastSpacerCheckTime >= 500L) || (selectedTabIndex.intValue != lastSpacerTabIndex)
+                if (shouldCheckSpacers) {
+                    lastSpacerCheckTime = nowSpacer
+                    lastSpacerTabIndex = selectedTabIndex.intValue
+                    if (wrapperId != 0) {
+                        val wrapper = decorView.findViewById<ViewGroup>(wrapperId)
+                        if (wrapper != null && topWidgetId != 0) {
                             val tw = wrapper.findViewById<View>(topWidgetId)
                             if (tw != null && tw.paddingBottom != 0) {
                                 tw.setPadding(tw.paddingLeft, tw.paddingTop, tw.paddingRight, 0)
                             }
                         }
                     }
-                }
-
-                // 4b. Collapse bottom spacers cj3 (Inbox), cpb/wxz (Friends), ctn (47.9.3), and any structural bar-sized bottom spacer
-                collapseAllById(decorView, cj3Id)
-                collapseAllById(decorView, cpbId)
-                collapseAllById(decorView, wxzId)
-                collapseAllById(decorView, ctnId)
-                if (decorW > 0 && decorH > 0) {
-                    val tmpLoc = IntArray(2)
-                    fun collapseBottomSpacers(root: View) {
-                        if (root !is ViewGroup &&
+                    val spacerLoc = IntArray(2)
+                    fun isSpacerLike(v: View): Boolean {
+                        if (v is ViewGroup && v.childCount > 0) return false
+                        if (v is TextView || v is ImageView) return false
+                        if (v.height !in 40..320) return false
+                        if (decorW > 0 && v.width in 1 until decorW / 2) return false
+                        if (decorH > 0) {
+                            v.getLocationOnScreen(spacerLoc)
+                            if (spacerLoc[1] < decorH - 360) return false
+                        }
+                        return true
+                    }
+                    fun collapseSpacersSinglePass(root: View) {
+                        if (root.visibility == View.GONE) return
+                        if (isRecyclerViewClass(root)) return
+                        val rid = root.id
+                        var matched = false
+                        if (rid != View.NO_ID) {
+                            for (sid in spacerIds) {
+                                if (rid == sid && isSpacerLike(root)) {
+                                    matched = true
+                                    break
+                                }
+                            }
+                        }
+                        if (!matched &&
+                            decorW > 0 && decorH > 0 &&
+                            root !is ViewGroup &&
                             root !is TextView &&
                             root !is ImageView &&
                             !root.isClickable &&
@@ -711,76 +1279,100 @@ class MainHook : IXposedHookLoadPackage {
                             root.width >= decorW / 2 &&
                             root.height in 80..220
                         ) {
-                            root.getLocationOnScreen(tmpLoc)
-                            if (tmpLoc[1] >= decorH - 260 && tmpLoc[1] + root.height <= decorH - 10) {
-                                root.visibility = View.GONE
-                                root.layoutParams?.let { lp ->
-                                    if (lp.height != 0) {
-                                        lp.height = 0
-                                        root.layoutParams = lp
+                            root.getLocationOnScreen(spacerLoc)
+                            if (spacerLoc[1] >= decorH - 260 && spacerLoc[1] + root.height <= decorH - 10) {
+                                matched = true
+                            }
+                        }
+                        if (matched) {
+                            if (root.visibility != View.GONE) root.visibility = View.GONE
+                            val lp = root.layoutParams
+                            if (lp != null && lp.height != 0) {
+                                lp.height = 0
+                                root.layoutParams = lp
+                            }
+                            return
+                        }
+                        if (root is ViewGroup) {
+                            for (ci in 0 until root.childCount) {
+                                collapseSpacersSinglePass(root.getChildAt(ci))
+                            }
+                        }
+                    }
+                    collapseSpacersSinglePass(decorView)
+                }
+
+                // 4c. Remove extra bottomMargin on Story progress bar containers (lkd/lkk) (video tabs only, throttled)
+                val shouldCheckWidgets = isVideoFeedTab && ((nowPreDraw - lastWidgetCheckTime >= 250L) || (curTabIdx != lastWidgetTabIndex))
+                if (shouldCheckWidgets) {
+                    lastWidgetCheckTime = nowPreDraw
+                    lastWidgetTabIndex = curTabIdx
+                    for (storyBarId in intArrayOf(lkdId, lkkId)) {
+                        if (storyBarId != 0) {
+                            decorView.findViewById<View>(storyBarId)?.let { storyBar ->
+                                if (storyBar.height in 1..120) {
+                                    val lp = storyBar.layoutParams as? ViewGroup.MarginLayoutParams
+                                    if (lp != null && lp.bottomMargin != 0) {
+                                        lp.bottomMargin = 0
+                                        storyBar.layoutParams = lp
                                     }
                                 }
                             }
                         }
-                        if (root is ViewGroup) {
-                            for (ci in 0 until root.childCount) {
-                                collapseBottomSpacers(root.getChildAt(ci))
-                            }
-                        }
                     }
-                    collapseBottomSpacers(decorView)
-                }
 
-                // 4c. Remove extra bottomMargin on Story progress bar containers (lkd/lkk) so Story UI sits right above the bar
-                for (storyBarId in intArrayOf(lkdId, lkkId)) {
-                    if (storyBarId != 0) {
-                        decorView.findViewById<View>(storyBarId)?.let { storyBar ->
-                            if (storyBar.height in 1..120) {
-                                val lp = storyBar.layoutParams as? ViewGroup.MarginLayoutParams
-                                if (lp != null && lp.bottomMargin != 0) {
-                                    lp.bottomMargin = 0
-                                    storyBar.layoutParams = lp
+                    // 4d. Offset all widget_container instances above the floating navbar via bottomMargin
+                    if (widgetContainerId != 0) {
+                        val density = activity.resources.displayMetrics.density
+                        val normalMargin = if (isSideRail) {
+                            (12f * density).toInt()
+                        } else {
+                            ((configState.value.bottomOffsetDp + 16f) * density).toInt()
+                        }
+                        fun applyWidgetMargin(root: View) {
+                            if (isRecyclerViewClass(root)) return
+                            if (root.id == widgetContainerId) {
+                                val tw = if (topWidgetId != 0) root.findViewById<View>(topWidgetId) else null
+                                val internalGap = if (root.height > 0 && tw != null && tw.bottom > 0) {
+                                    (root.height - tw.bottom).coerceAtLeast(0)
+                                } else {
+                                    0
+                                }
+                                val targetWidgetMargin = (normalMargin - internalGap).coerceAtLeast(0)
+                                val lp = root.layoutParams as? ViewGroup.MarginLayoutParams
+                                if (lp != null && lp.bottomMargin != targetWidgetMargin) {
+                                    lp.bottomMargin = targetWidgetMargin
+                                    root.layoutParams = lp
+                                }
+                            }
+                            if (root is ViewGroup) {
+                                for (ci in 0 until root.childCount) {
+                                    applyWidgetMargin(root.getChildAt(ci))
                                 }
                             }
                         }
+                        applyWidgetMargin(decorView)
                     }
                 }
 
-                // 4d. Offset all widget_container instances above the floating navbar via bottomMargin
-                if (widgetContainerId != 0) {
-                    val density = activity.resources.displayMetrics.density
-                    val normalMargin = ((configState.value.bottomOffsetDp + 16f) * density).toInt()
-                    fun applyWidgetMargin(root: View) {
-                        if (root.id == widgetContainerId) {
-                            val tw = if (topWidgetId != 0) root.findViewById<View>(topWidgetId) else null
-                            val internalGap = if (root.height > 0 && tw != null && tw.bottom > 0) {
-                                (root.height - tw.bottom).coerceAtLeast(0)
-                            } else {
-                                0
-                            }
-                            val targetWidgetMargin = (normalMargin - internalGap).coerceAtLeast(0)
-                            val lp = root.layoutParams as? ViewGroup.MarginLayoutParams
-                            if (lp != null && lp.bottomMargin != targetWidgetMargin) {
-                                lp.bottomMargin = targetWidgetMargin
-                                root.layoutParams = lp
-                            }
-                        }
-                        if (root is ViewGroup) {
-                            for (ci in 0 until root.childCount) {
-                                applyWidgetMargin(root.getChildAt(ci))
-                            }
-                        }
+                // 5. Lift video_seek_bar above the floating liquid navbar and host AndroidLiquidGlass LiquidSlider over it (video tabs only, cached)
+                val vsb = if (isVideoFeedTab && vsbId != 0) {
+                    cachedVsb?.takeIf { it.isAttachedToWindow } ?: run {
+                        if (nowPreDraw - lastVsbLookupTime >= 250L) {
+                            lastVsbLookupTime = nowPreDraw
+                            container.findViewById<View>(vsbId).also { cachedVsb = it }
+                        } else null
                     }
-                    applyWidgetMargin(decorView)
-                }
-
-                // 5. Lift video_seek_bar above the floating liquid navbar and host AndroidLiquidGlass LiquidSlider over it
-                val vsb = if (vsbId != 0) container.findViewById<View>(vsbId) else null
+                } else null
                 var seekShown = false
                 if (vsb != null) {
                     val density = activity.resources.displayMetrics.density
                     val lp = vsb.layoutParams as? ViewGroup.MarginLayoutParams
-                    val targetMargin = ((configState.value.bottomOffsetDp + 4f) * density).toInt()
+                    val targetMargin = if (isSideRail) {
+                        (8f * density).toInt()
+                    } else {
+                        ((configState.value.bottomOffsetDp + 4f) * density).toInt()
+                    }
                     if (lp != null && lp.bottomMargin != targetMargin) {
                         lp.bottomMargin = targetMargin
                         vsb.layoutParams = lp
@@ -916,47 +1508,58 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
 
-                // 6. Host Liquid Glass Top Bar (Following / For You + Search) in topPopupWindow
-                fun findSearchBtnStructural(root: View): View? {
-                    if (root is android.widget.ImageView &&
-                        root.isShown &&
-                        root.isClickable &&
-                        root.contentDescription?.toString()?.equals("Search", ignoreCase = true) == true
-                    ) {
-                        val loc = IntArray(2)
-                        root.getLocationOnScreen(loc)
-                        if (loc[1] in 0..400) return root
-                    }
-                    if (root is ViewGroup) {
-                        for (ci in 0 until root.childCount) {
-                            findSearchBtnStructural(root.getChildAt(ci))?.let { return it }
+                // 6. Host Liquid Glass Top Bar (Following / For You + Search) in topPopupWindow (Home tab only, cached)
+                var hsv: android.widget.HorizontalScrollView? = null
+                var searchBtn: View? = null
+                var tabStrip: ViewGroup? = null
+                if (shouldShowBar && configState.value.liquidTopBar && curTabIdx == 0) {
+                    fun findSearchBtnStructural(root: View): View? {
+                        if (isRecyclerViewClass(root)) return null
+                        if (root is android.widget.ImageView &&
+                            root.isShown &&
+                            root.isClickable &&
+                            root.contentDescription?.toString()?.equals("Search", ignoreCase = true) == true
+                        ) {
+                            val loc = IntArray(2)
+                            root.getLocationOnScreen(loc)
+                            if (loc[1] in 0..400) return root
                         }
+                        if (root is ViewGroup) {
+                            for (ci in 0 until root.childCount) {
+                                findSearchBtnStructural(root.getChildAt(ci))?.let { return it }
+                            }
+                        }
+                        return null
                     }
-                    return null
-                }
-                fun isValidSearchBtn(v: View?): Boolean =
-                    v != null && v.isShown && v.contentDescription?.toString()?.equals("Search", ignoreCase = true) == true
+                    fun isValidSearchBtn(v: View?): Boolean =
+                        v != null && v.isAttachedToWindow && v.isShown && v.contentDescription?.toString()?.equals("Search", ignoreCase = true) == true
 
-                val searchBtn = (if (kgdId != 0) decorView.findViewById<View>(kgdId)?.takeIf { isValidSearchBtn(it) } else null)
-                    ?: (if (kayId != 0) decorView.findViewById<View>(kayId)?.takeIf { isValidSearchBtn(it) } else null)
-                    ?: findSearchBtnStructural(decorView)
-                val topParent = searchBtn?.parent as? ViewGroup
-                fun findHsv(v: View): android.widget.HorizontalScrollView? {
-                    if (v is android.widget.HorizontalScrollView) return v
-                    if (v is ViewGroup) {
-                        for (ci in 0 until v.childCount) {
-                            findHsv(v.getChildAt(ci))?.let { return it }
-                        }
+                    searchBtn = cachedSearchBtn?.takeIf { isValidSearchBtn(it) } ?: run {
+                        if (nowPreDraw - lastSearchLookupTime >= 300L) {
+                            lastSearchLookupTime = nowPreDraw
+                            ((if (kgdId != 0) decorView.findViewById<View>(kgdId)?.takeIf { isValidSearchBtn(it) } else null)
+                                ?: (if (kayId != 0) decorView.findViewById<View>(kayId)?.takeIf { isValidSearchBtn(it) } else null)
+                                ?: findSearchBtnStructural(decorView)).also { cachedSearchBtn = it }
+                        } else null
                     }
-                    return null
+                    val topParent = searchBtn?.parent as? ViewGroup
+                    fun findHsv(v: View): android.widget.HorizontalScrollView? {
+                        if (v is android.widget.HorizontalScrollView) return v
+                        if (v is ViewGroup) {
+                            for (ci in 0 until v.childCount) {
+                                findHsv(v.getChildAt(ci))?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    hsv = topParent?.let { findHsv(it) }
+                    tabStrip = hsv?.getChildAt(0) as? ViewGroup
                 }
-                val hsv = topParent?.let { findHsv(it) }
-                val tabStrip = hsv?.getChildAt(0) as? ViewGroup
                 activeTopTabStrip = tabStrip
                 activeSearchBtn = searchBtn
 
                 val showTopBar = shouldShowBar && configState.value.liquidTopBar &&
-                    selectedTabIndex.intValue == 0 &&
+                    curTabIdx == 0 &&
                     searchBtn != null && searchBtn.isShown &&
                     hsv != null && hsv.isShown &&
                     tabStrip != null && tabStrip.childCount > 0
@@ -1024,7 +1627,6 @@ class MainHook : IXposedHookLoadPackage {
                 if (bar != null) {
                     if (bar.visibility == View.VISIBLE) bar.visibility = View.INVISIBLE
                     if (bar.alpha != 0f) bar.alpha = 0f
-                    bar.setOnTouchListener { _, _ -> true }
                     val lp = bar.layoutParams
                     if (lp != null && lp.height != 0) {
                         lp.height = 0
@@ -1053,7 +1655,7 @@ class MainHook : IXposedHookLoadPackage {
                                 lastDrawables[i] = d
                                 lastSelected[i] = sel
                                 try {
-                                    val bmp = if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) {
+                                    val rawBmp = if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) {
                                         d.bitmap
                                     } else {
                                         val w = d.intrinsicWidth.takeIf { it > 0 } ?: 126
@@ -1066,6 +1668,7 @@ class MainHook : IXposedHookLoadPackage {
                                         d.bounds = oldBounds
                                         b
                                     }
+                                    val bmp = centerBitmapContent(rawBmp)
                                     if (tabBitmaps[i] != bmp) {
                                         tabBitmaps[i] = bmp
                                     }
@@ -1135,15 +1738,17 @@ class MainHook : IXposedHookLoadPackage {
                         }
                     }
                 }
-                if (cphId != 0) {
-                    val divider = decorView.findViewById<View>(cphId)
-                    if (divider != null && (divider.parent === container || divider.parent === bar || (divider.height in 1..12 && (decorW <= 0 || divider.width >= decorW / 2)))) {
-                        if (divider.visibility != View.GONE) divider.visibility = View.GONE
-                        if (divider.alpha != 0f) divider.alpha = 0f
-                        val dlp = divider.layoutParams
-                        if (dlp != null && dlp.height != 0) {
-                            dlp.height = 0
-                            divider.layoutParams = dlp
+                for (divId in intArrayOf(cphId, e8pId)) {
+                    if (divId != 0) {
+                        val divider = decorView.findViewById<View>(divId)
+                        if (divider != null && (divider.parent === container || divider.parent === bar || (divider.height in 1..12 && (decorW <= 0 || divider.width >= decorW / 2)))) {
+                            if (divider.visibility != View.GONE) divider.visibility = View.GONE
+                            if (divider.alpha != 0f) divider.alpha = 0f
+                            val dlp = divider.layoutParams
+                            if (dlp != null && dlp.height != 0) {
+                                dlp.height = 0
+                                divider.layoutParams = dlp
+                            }
                         }
                     }
                 }
@@ -1167,62 +1772,169 @@ class MainHook : IXposedHookLoadPackage {
             val mainHandler = Handler(Looper.getMainLooper())
             var bmpA: Bitmap? = null
             var bmpB: Bitmap? = null
-            var blendBitmap: Bitmap? = null
-            var blendCanvas: android.graphics.Canvas? = null
-            var isFirstBlendFrame = true
             val smoothPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
                 isDither = true
             }
             var uiBmp: Bitmap? = null
-            val svBmps = arrayOfNulls<Bitmap>(2)
+            val svBmps = arrayOfNulls<Bitmap>(4)
             var useA = true
             var isCopying = false
             var lastCopyTime = 0L
 
+            fun allocSmallSvBmp(existing: Bitmap?, svW: Int, svH: Int): Bitmap {
+                val maxDim = 320f
+                val scale = minOf(1f, maxDim / maxOf(svW, svH).coerceAtLeast(1).toFloat())
+                val bw = (svW * scale).toInt().coerceAtLeast(16)
+                val bh = (svH * scale).toInt().coerceAtLeast(16)
+                if (existing != null && existing.width == bw && existing.height == bh && !existing.isRecycled) {
+                    return existing
+                }
+                return Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565)
+            }
+
             fun collectIntersectingSurfaceViews(
                 root: View,
                 barScreenRect: Rect,
-                out: MutableList<Triple<SurfaceView, Rect, Rect>>
+                out: MutableList<Triple<Surface, RectF, Rect>>
             ) {
                 if (!root.isShown) return
-                if (root is SurfaceView && root.width > 0 && root.height > 0 && root.holder.surface?.isValid == true) {
-                    val svLoc = IntArray(2)
-                    root.getLocationOnScreen(svLoc)
-                    val svLeft = svLoc[0]
-                    val svTop = svLoc[1]
-                    val svRight = svLeft + root.width
-                    val svBottom = svTop + root.height
-                    val iLeft = maxOf(barScreenRect.left, svLeft)
-                    val iTop = maxOf(barScreenRect.top, svTop)
-                    val iRight = minOf(barScreenRect.right, svRight)
-                    val iBottom = minOf(barScreenRect.bottom, svBottom)
-                    if (iLeft < iRight && iTop < iBottom && out.size < 2) {
-                        val sf = root.holder.surfaceFrame
-                        val sx = if (sf != null && sf.width() > 0) sf.width().toFloat() / root.width else 1f
-                        val sy = if (sf != null && sf.height() > 0) sf.height().toFloat() / root.height else 1f
-                        val srcW = if (sf != null && sf.width() > 0) sf.width() else root.width
-                        val srcH = if (sf != null && sf.height() > 0) sf.height() else root.height
-                        val svSrc = Rect(
-                            ((iLeft - svLeft) * sx).toInt().coerceIn(0, (srcW - 1).coerceAtLeast(0)),
-                            ((iTop - svTop) * sy).toInt().coerceIn(0, (srcH - 1).coerceAtLeast(0)),
-                            ((iRight - svLeft) * sx).toInt().coerceIn(1, srcW.coerceAtLeast(1)),
-                            ((iBottom - svTop) * sy).toInt().coerceIn(1, srcH.coerceAtLeast(1))
-                        )
-                        val dstRect = Rect(
-                            iLeft - barScreenRect.left,
-                            iTop - barScreenRect.top,
-                            iRight - barScreenRect.left,
-                            iBottom - barScreenRect.top
-                        )
-                        if (svSrc.width() > 0 && svSrc.height() > 0 && dstRect.width() > 0 && dstRect.height() > 0) {
-                            out.add(Triple(root, svSrc, dstRect))
+                if (root is SurfaceView && root.width > 0 && root.height > 0) {
+                    val targetSurface = getActiveVideoSurface(root)
+                    if (targetSurface != null && targetSurface.isValid) {
+                        val svLoc = IntArray(2)
+                        root.getLocationOnScreen(svLoc)
+                        val svLeft = svLoc[0]
+                        val svTop = svLoc[1]
+                        val svRight = svLeft + root.width
+                        val svBottom = svTop + root.height
+                        val iLeft = maxOf(barScreenRect.left, svLeft)
+                        val iTop = maxOf(barScreenRect.top, svTop)
+                        val iRight = minOf(barScreenRect.right, svRight)
+                        val iBottom = minOf(barScreenRect.bottom, svBottom)
+                        if (iLeft < iRight && iTop < iBottom && out.size < 4) {
+                            val normCrop = RectF(
+                                ((iLeft - svLeft).toFloat() / root.width).coerceIn(0f, 1f),
+                                ((iTop - svTop).toFloat() / root.height).coerceIn(0f, 1f),
+                                ((iRight - svLeft).toFloat() / root.width).coerceIn(0f, 1f),
+                                ((iBottom - svTop).toFloat() / root.height).coerceIn(0f, 1f)
+                            )
+                            val dstRect = Rect(
+                                iLeft - barScreenRect.left,
+                                iTop - barScreenRect.top,
+                                iRight - barScreenRect.left,
+                                iBottom - barScreenRect.top
+                            )
+                            if (normCrop.width() > 0f && normCrop.height() > 0f && dstRect.width() > 0 && dstRect.height() > 0) {
+                                out.add(Triple(targetSurface, normCrop, dstRect))
+                            }
                         }
                     }
                     return
                 }
                 if (root is ViewGroup) {
+                    if (isRecyclerViewClass(root)) return
                     for (ci in 0 until root.childCount) {
                         collectIntersectingSurfaceViews(root.getChildAt(ci), barScreenRect, out)
+                    }
+                }
+            }
+
+            fun requestVideoBackdrop(
+                window: android.view.Window,
+                uiRect: Rect,
+                screenRect: Rect,
+                targetBmp: Bitmap,
+                curUiBmp: Bitmap,
+                svPool: Array<Bitmap?>,
+                onComplete: () -> Unit
+            ) {
+                val svTargets = ArrayList<Triple<Surface, RectF, Rect>>(4)
+                val tabIdx = selectedTabIndex.intValue
+                if (tabIdx == 0 || tabIdx == 1) {
+                    collectIntersectingSurfaceViews(decorView, screenRect, svTargets)
+                }
+
+                // Fast zero-copy path when no SurfaceView intersects: PixelCopy directly into
+                // the (half-res) targetBmp with hardware downscaling, skipping curUiBmp + Canvas.
+                if (svTargets.isEmpty()) {
+                    try {
+                        PixelCopy.request(window, uiRect, targetBmp, { _ ->
+                            onComplete()
+                        }, mainHandler)
+                    } catch (_: Throwable) {
+                        onComplete()
+                    }
+                    return
+                }
+
+                val scaleX = targetBmp.width.toFloat() / screenRect.width().coerceAtLeast(1)
+                val scaleY = targetBmp.height.toFloat() / screenRect.height().coerceAtLeast(1)
+
+                val remaining = java.util.concurrent.atomic.AtomicInteger(1 + svTargets.size)
+                val uiOk = java.util.concurrent.atomic.AtomicBoolean(false)
+                val svResults = arrayOfNulls<Triple<Bitmap, RectF, Rect>>(svTargets.size)
+
+                fun finishBatchIfDone() {
+                    if (remaining.decrementAndGet() == 0) {
+                        val c = android.graphics.Canvas(targetBmp)
+                        c.drawColor(android.graphics.Color.BLACK)
+                        for (resTriple in svResults) {
+                            if (resTriple != null) {
+                                val (bmp, normCrop, dstRect) = resTriple
+                                val srcRect = Rect(
+                                    (normCrop.left * bmp.width).toInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0)),
+                                    (normCrop.top * bmp.height).toInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0)),
+                                    (normCrop.right * bmp.width).toInt().coerceIn(1, bmp.width.coerceAtLeast(1)),
+                                    (normCrop.bottom * bmp.height).toInt().coerceIn(1, bmp.height.coerceAtLeast(1))
+                                )
+                                if (srcRect.width() > 0 && srcRect.height() > 0) {
+                                    val scaledDst = Rect(
+                                        (dstRect.left * scaleX).toInt(),
+                                        (dstRect.top * scaleY).toInt(),
+                                        (dstRect.right * scaleX).toInt().coerceAtLeast((dstRect.left * scaleX).toInt() + 1),
+                                        (dstRect.bottom * scaleY).toInt().coerceAtLeast((dstRect.top * scaleY).toInt() + 1)
+                                    )
+                                    c.drawBitmap(bmp, srcRect, scaledDst, smoothPaint)
+                                }
+                            }
+                        }
+                        if (uiOk.get()) {
+                            c.drawBitmap(curUiBmp, 0f, 0f, null)
+                        }
+                        onComplete()
+                    }
+                }
+
+                try {
+                    PixelCopy.request(window, uiRect, curUiBmp, { result ->
+                        if (result == PixelCopy.SUCCESS) uiOk.set(true)
+                        finishBatchIfDone()
+                    }, mainHandler)
+                } catch (_: Throwable) {
+                    finishBatchIfDone()
+                }
+
+                for (idx in svTargets.indices) {
+                    val (surface, normCrop, dstRect) = svTargets[idx]
+                    val estW = (dstRect.width() / normCrop.width()).toInt().coerceAtLeast(16)
+                    val estH = (dstRect.height() / normCrop.height()).toInt().coerceAtLeast(16)
+                    val svBmp = allocSmallSvBmp(svPool.getOrNull(idx), estW, estH).also {
+                        if (idx < svPool.size) svPool[idx] = it
+                    }
+                    try {
+                        PixelCopy.request(surface, null, svBmp, { result ->
+                            if (result == PixelCopy.SUCCESS) {
+                                svResults[idx] = Triple(svBmp, normCrop, dstRect)
+                            } else {
+                                val errKey = System.identityHashCode(surface) * 31 + result
+                                if (loggedSurfaceCopyErrors.add(errKey)) {
+                                    Log.w(TAG, "PixelCopy(childSurface) failed: code=$result valid=${surface.isValid}")
+                                }
+                            }
+                            finishBatchIfDone()
+                        }, mainHandler)
+                    } catch (t: Throwable) {
+                        finishBatchIfDone()
                     }
                 }
             }
@@ -1230,6 +1942,8 @@ class MainHook : IXposedHookLoadPackage {
             lateinit var composeView: ComposeView
 
             var frameCount = 0
+            var lastCopyTabIndex = -1
+            var lastTabSwitchTime = 0L
             val frameCallback = object : Choreographer.FrameCallback {
                 override fun doFrame(frameTimeNanos: Long) {
                     val window = activity.window
@@ -1244,9 +1958,27 @@ class MainHook : IXposedHookLoadPackage {
                             lastConfigCheckTime = now
                             refreshConfig(activity, force = false)
                         }
-                        if (selectedTabIndex.intValue == 4 && configState.value.useProfileAvatar && now - lastAvatarCheckTime >= 1000) {
+                        val avatarIntervalMs = if (profileAvatarBitmap.value != null) 15_000L else 1000L
+                        if (selectedTabIndex.intValue == 4 && configState.value.useProfileAvatar && now - lastAvatarCheckTime >= avatarIntervalMs) {
                             lastAvatarCheckTime = now
-                            val avatarBtn = if (bq4Id != 0) decorView.findViewById<View>(bq4Id) else null
+                            fun isProfileAvatarContainer(v: View?): Boolean {
+                                if (v !is ViewGroup || !v.isShown) return false
+                                return v.contentDescription?.toString()?.contains("Profile photo", ignoreCase = true) == true
+                            }
+                            fun findProfileAvatarContainer(root: View): ViewGroup? {
+                                if (!root.isShown) return null
+                                if (isRecyclerViewClass(root)) return null
+                                if (isProfileAvatarContainer(root)) return root as ViewGroup
+                                if (root is ViewGroup) {
+                                    for (ci in 0 until root.childCount) {
+                                        findProfileAvatarContainer(root.getChildAt(ci))?.let { return it }
+                                    }
+                                }
+                                return null
+                            }
+                            val avatarBtn = (if (dvId != 0) decorView.findViewById<View>(dvId)?.takeIf { isProfileAvatarContainer(it) } else null)
+                                ?: (if (bq4Id != 0) decorView.findViewById<View>(bq4Id)?.takeIf { isProfileAvatarContainer(it) } else null)
+                                ?: findProfileAvatarContainer(decorView)
                             if (avatarBtn is ViewGroup && avatarBtn.isShown) {
                                 var bestIv: ImageView? = null
                                 var bestArea = 0
@@ -1287,7 +2019,19 @@ class MainHook : IXposedHookLoadPackage {
                                 }
                             }
                         }
-                        if (now - lastCopyTime >= 16 && !isCopying) {
+                        val tabForCopy = selectedTabIndex.intValue
+                        if (tabForCopy != lastCopyTabIndex) {
+                            lastCopyTabIndex = tabForCopy
+                            lastTabSwitchTime = now
+                        }
+                        val inSwitchBurst = (now - lastTabSwitchTime) < 450L
+                        val copyIntervalMs = when {
+                            tabForCopy == 0 || tabForCopy == 1 -> 16L
+                            inSwitchBurst -> 33L
+                            tabForCopy == 4 -> 250L
+                            else -> 33L
+                        }
+                        if ((now - lastCopyTime >= copyIntervalMs) && !isCopying) {
                             val decorW = window.decorView.width
                             val decorH = window.decorView.height
                             val density = activity.resources.displayMetrics.density
@@ -1297,9 +2041,10 @@ class MainHook : IXposedHookLoadPackage {
                             window.decorView.getLocationOnScreen(decLoc)
 
                             // Sample EXACTLY what is behind the capsule in activity.window (no self-capture because composeView is in a separate PopupWindow)
-                            val padH = (16f * density).toInt()
-                            val padTop = (6f * density).toInt()
-                            val padBot = (4f * density).toInt()
+                            val isVert = isVerticalBarState.value
+                            val padH = ((if (isVert) 8f else 16f) * density).toInt()
+                            val padTop = ((if (isVert) 8f else 6f) * density).toInt()
+                            val padBot = ((if (isVert) 8f else 4f) * density).toInt()
                             val navLeft = (compLoc[0] - decLoc[0] + padH).coerceIn(0, (decorW - 1).coerceAtLeast(0))
                             val navTop = (compLoc[1] - decLoc[1] + padTop).coerceIn(0, (decorH - 1).coerceAtLeast(0))
                             val navRight = (compLoc[0] - decLoc[0] + composeView.width - padH).coerceIn(navLeft + 1, decorW.coerceAtLeast(navLeft + 1))
@@ -1309,15 +2054,17 @@ class MainHook : IXposedHookLoadPackage {
                             if (rect.width() > 0 && rect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isCopying = true
                                 lastCopyTime = now
+                                val bw = (rect.width() / 2).coerceAtLeast(16)
+                                val bh = (rect.height() / 2).coerceAtLeast(16)
                                 val targetBmp = if (useA) {
-                                    bmpA?.takeIf { it.width == rect.width() && it.height == rect.height() }
-                                        ?: Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.RGB_565).also { bmpA = it }
+                                    bmpA?.takeIf { it.width == bw && it.height == bh }
+                                        ?: Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565).also { bmpA = it }
                                 } else {
-                                    bmpB?.takeIf { it.width == rect.width() && it.height == rect.height() }
-                                        ?: Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.RGB_565).also { bmpB = it }
+                                    bmpB?.takeIf { it.width == bw && it.height == bh }
+                                        ?: Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565).also { bmpB = it }
                                 }
-                                val curUiBmp = uiBmp?.takeIf { it.width == rect.width() && it.height == rect.height() }
-                                    ?: Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.ARGB_8888).also { uiBmp = it }
+                                val curUiBmp = uiBmp?.takeIf { it.width == bw && it.height == bh }
+                                    ?: Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { uiBmp = it }
 
                                 val barScreenRect = Rect(
                                     compLoc[0] + padH,
@@ -1325,59 +2072,18 @@ class MainHook : IXposedHookLoadPackage {
                                     compLoc[0] + composeView.width - padH,
                                     compLoc[1] + composeView.height - padBot
                                 )
-                                val svTargets = ArrayList<Triple<SurfaceView, Rect, Rect>>(2)
-                                val searchRoot = (if (wrapperId != 0) decorView.findViewById<View>(wrapperId) else null) ?: decorView
-                                collectIntersectingSurfaceViews(searchRoot, barScreenRect, svTargets)
-
-                                val totalRequests = 1 + svTargets.size
-                                val remaining = java.util.concurrent.atomic.AtomicInteger(totalRequests)
-                                val uiOk = java.util.concurrent.atomic.AtomicBoolean(false)
-                                val svResults = arrayOfNulls<Pair<Bitmap, Rect>>(svTargets.size)
-
-                                fun finishBatchIfDone() {
-                                    if (remaining.decrementAndGet() == 0) {
-                                        val c = android.graphics.Canvas(targetBmp)
-                                        c.drawColor(android.graphics.Color.BLACK)
-                                        for (resPair in svResults) {
-                                            if (resPair != null) {
-                                                c.drawBitmap(resPair.first, null, resPair.second, smoothPaint)
-                                            }
-                                        }
-                                        if (uiOk.get()) {
-                                            c.drawBitmap(curUiBmp, 0f, 0f, null)
-                                        }
-                                        isCopying = false
-                                        backgroundSnapshot.value = targetBmp
-                                        isDarkTheme.value = updateIsDark()
-                                        useA = !useA
-                                    }
-                                }
-
-                                try {
-                                    PixelCopy.request(window, rect, curUiBmp, { result ->
-                                        if (result == PixelCopy.SUCCESS) {
-                                            uiOk.set(true)
-                                        }
-                                        finishBatchIfDone()
-                                    }, mainHandler)
-                                } catch (t: Throwable) {
-                                    finishBatchIfDone()
-                                }
-
-                                for (idx in svTargets.indices) {
-                                    val (sv, svSrc, dstRect) = svTargets[idx]
-                                    val svBmp = svBmps[idx]?.takeIf { it.width == dstRect.width() && it.height == dstRect.height() }
-                                        ?: Bitmap.createBitmap(dstRect.width(), dstRect.height(), Bitmap.Config.RGB_565).also { svBmps[idx] = it }
-                                    try {
-                                        PixelCopy.request(sv, svSrc, svBmp, { result ->
-                                            if (result == PixelCopy.SUCCESS) {
-                                                svResults[idx] = Pair(svBmp, dstRect)
-                                            }
-                                            finishBatchIfDone()
-                                        }, mainHandler)
-                                    } catch (t: Throwable) {
-                                        finishBatchIfDone()
-                                    }
+                                requestVideoBackdrop(
+                                    window = window,
+                                    uiRect = rect,
+                                    screenRect = barScreenRect,
+                                    targetBmp = targetBmp,
+                                    curUiBmp = curUiBmp,
+                                    svPool = svBmps
+                                ) {
+                                    isCopying = false
+                                    backgroundSnapshot.value = targetBmp
+                                    isDarkTheme.value = updateIsDark()
+                                    useA = !useA
                                 }
                             }
                         }
@@ -1401,15 +2107,17 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (tRect.width() > 0 && tRect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isTopCopying = true
+                                val tbw = (tRect.width() / 2).coerceAtLeast(16)
+                                val tbh = (tRect.height() / 2).coerceAtLeast(16)
                                 val targetTopBmp = if (topUseA) {
-                                    topBmpA?.takeIf { it.width == tRect.width() && it.height == tRect.height() }
-                                        ?: Bitmap.createBitmap(tRect.width(), tRect.height(), Bitmap.Config.RGB_565).also { topBmpA = it }
+                                    topBmpA?.takeIf { it.width == tbw && it.height == tbh }
+                                        ?: Bitmap.createBitmap(tbw, tbh, Bitmap.Config.RGB_565).also { topBmpA = it }
                                 } else {
-                                    topBmpB?.takeIf { it.width == tRect.width() && it.height == tRect.height() }
-                                        ?: Bitmap.createBitmap(tRect.width(), tRect.height(), Bitmap.Config.RGB_565).also { topBmpB = it }
+                                    topBmpB?.takeIf { it.width == tbw && it.height == tbh }
+                                        ?: Bitmap.createBitmap(tbw, tbh, Bitmap.Config.RGB_565).also { topBmpB = it }
                                 }
-                                val curTopUiBmp = topUiBmp?.takeIf { it.width == tRect.width() && it.height == tRect.height() }
-                                    ?: Bitmap.createBitmap(tRect.width(), tRect.height(), Bitmap.Config.ARGB_8888).also { topUiBmp = it }
+                                val curTopUiBmp = topUiBmp?.takeIf { it.width == tbw && it.height == tbh }
+                                    ?: Bitmap.createBitmap(tbw, tbh, Bitmap.Config.ARGB_8888).also { topUiBmp = it }
 
                                 val topScreenRect = Rect(
                                     topLoc[0],
@@ -1417,53 +2125,17 @@ class MainHook : IXposedHookLoadPackage {
                                     topLoc[0] + tcv.width,
                                     topLoc[1] + tcv.height - padV
                                 )
-                                val topSvTargets = ArrayList<Triple<SurfaceView, Rect, Rect>>(2)
-                                val searchRoot = (if (wrapperId != 0) decorView.findViewById<View>(wrapperId) else null) ?: decorView
-                                collectIntersectingSurfaceViews(searchRoot, topScreenRect, topSvTargets)
-
-                                val topRemaining = java.util.concurrent.atomic.AtomicInteger(1 + topSvTargets.size)
-                                val topUiOk = java.util.concurrent.atomic.AtomicBoolean(false)
-                                val topSvResults = arrayOfNulls<Pair<Bitmap, Rect>>(topSvTargets.size)
-
-                                fun finishTopBatchIfDone() {
-                                    if (topRemaining.decrementAndGet() == 0) {
-                                        val c = android.graphics.Canvas(targetTopBmp)
-                                        c.drawColor(android.graphics.Color.BLACK)
-                                        for (resPair in topSvResults) {
-                                            if (resPair != null) {
-                                                c.drawBitmap(resPair.first, null, resPair.second, smoothPaint)
-                                            }
-                                        }
-                                        if (topUiOk.get()) {
-                                            c.drawBitmap(curTopUiBmp, 0f, 0f, null)
-                                        }
-                                        isTopCopying = false
-                                        topBackgroundSnapshot.value = targetTopBmp
-                                        topUseA = !topUseA
-                                    }
-                                }
-
-                                try {
-                                    PixelCopy.request(window, tRect, curTopUiBmp, { result ->
-                                        if (result == PixelCopy.SUCCESS) topUiOk.set(true)
-                                        finishTopBatchIfDone()
-                                    }, mainHandler)
-                                } catch (_: Throwable) {
-                                    finishTopBatchIfDone()
-                                }
-
-                                for (idx in topSvTargets.indices) {
-                                    val (sv, svSrc, dstRect) = topSvTargets[idx]
-                                    val svBmp = topSvBmps[idx]?.takeIf { it.width == dstRect.width() && it.height == dstRect.height() }
-                                        ?: Bitmap.createBitmap(dstRect.width(), dstRect.height(), Bitmap.Config.RGB_565).also { topSvBmps[idx] = it }
-                                    try {
-                                        PixelCopy.request(sv, svSrc, svBmp, { result ->
-                                            if (result == PixelCopy.SUCCESS) topSvResults[idx] = Pair(svBmp, dstRect)
-                                            finishTopBatchIfDone()
-                                        }, mainHandler)
-                                    } catch (_: Throwable) {
-                                        finishTopBatchIfDone()
-                                    }
+                                requestVideoBackdrop(
+                                    window = window,
+                                    uiRect = tRect,
+                                    screenRect = topScreenRect,
+                                    targetBmp = targetTopBmp,
+                                    curUiBmp = curTopUiBmp,
+                                    svPool = topSvBmps
+                                ) {
+                                    isTopCopying = false
+                                    topBackgroundSnapshot.value = targetTopBmp
+                                    topUseA = !topUseA
                                 }
                             }
                         }
@@ -1487,15 +2159,17 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (sRect.width() > 0 && sRect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isSeekCopying = true
+                                val sbw = (sRect.width() / 2).coerceAtLeast(16)
+                                val sbh = (sRect.height() / 2).coerceAtLeast(16)
                                 val targetSeekBmp = if (seekUseA) {
-                                    seekBmpA?.takeIf { it.width == sRect.width() && it.height == sRect.height() }
-                                        ?: Bitmap.createBitmap(sRect.width(), sRect.height(), Bitmap.Config.RGB_565).also { seekBmpA = it }
+                                    seekBmpA?.takeIf { it.width == sbw && it.height == sbh }
+                                        ?: Bitmap.createBitmap(sbw, sbh, Bitmap.Config.RGB_565).also { seekBmpA = it }
                                 } else {
-                                    seekBmpB?.takeIf { it.width == sRect.width() && it.height == sRect.height() }
-                                        ?: Bitmap.createBitmap(sRect.width(), sRect.height(), Bitmap.Config.RGB_565).also { seekBmpB = it }
+                                    seekBmpB?.takeIf { it.width == sbw && it.height == sbh }
+                                        ?: Bitmap.createBitmap(sbw, sbh, Bitmap.Config.RGB_565).also { seekBmpB = it }
                                 }
-                                val curSeekUiBmp = seekUiBmp?.takeIf { it.width == sRect.width() && it.height == sRect.height() }
-                                    ?: Bitmap.createBitmap(sRect.width(), sRect.height(), Bitmap.Config.ARGB_8888).also { seekUiBmp = it }
+                                val curSeekUiBmp = seekUiBmp?.takeIf { it.width == sbw && it.height == sbh }
+                                    ?: Bitmap.createBitmap(sbw, sbh, Bitmap.Config.ARGB_8888).also { seekUiBmp = it }
 
                                 val seekScreenRect = Rect(
                                     sLoc[0] + padH,
@@ -1503,53 +2177,17 @@ class MainHook : IXposedHookLoadPackage {
                                     sLoc[0] + scv.width - padH,
                                     sLoc[1] + scv.height
                                 )
-                                val seekSvTargets = ArrayList<Triple<SurfaceView, Rect, Rect>>(2)
-                                val searchRoot = (if (wrapperId != 0) decorView.findViewById<View>(wrapperId) else null) ?: decorView
-                                collectIntersectingSurfaceViews(searchRoot, seekScreenRect, seekSvTargets)
-
-                                val seekRemaining = java.util.concurrent.atomic.AtomicInteger(1 + seekSvTargets.size)
-                                val seekUiOk = java.util.concurrent.atomic.AtomicBoolean(false)
-                                val seekSvResults = arrayOfNulls<Pair<Bitmap, Rect>>(seekSvTargets.size)
-
-                                fun finishSeekBatchIfDone() {
-                                    if (seekRemaining.decrementAndGet() == 0) {
-                                        val c = android.graphics.Canvas(targetSeekBmp)
-                                        c.drawColor(android.graphics.Color.BLACK)
-                                        for (resPair in seekSvResults) {
-                                            if (resPair != null) {
-                                                c.drawBitmap(resPair.first, null, resPair.second, smoothPaint)
-                                            }
-                                        }
-                                        if (seekUiOk.get()) {
-                                            c.drawBitmap(curSeekUiBmp, 0f, 0f, null)
-                                        }
-                                        isSeekCopying = false
-                                        seekBackgroundSnapshot.value = targetSeekBmp
-                                        seekUseA = !seekUseA
-                                    }
-                                }
-
-                                try {
-                                    PixelCopy.request(window, sRect, curSeekUiBmp, { result ->
-                                        if (result == PixelCopy.SUCCESS) seekUiOk.set(true)
-                                        finishSeekBatchIfDone()
-                                    }, mainHandler)
-                                } catch (_: Throwable) {
-                                    finishSeekBatchIfDone()
-                                }
-
-                                for (idx in seekSvTargets.indices) {
-                                    val (sv, svSrc, dstRect) = seekSvTargets[idx]
-                                    val svBmp = seekSvBmps[idx]?.takeIf { it.width == dstRect.width() && it.height == dstRect.height() }
-                                        ?: Bitmap.createBitmap(dstRect.width(), dstRect.height(), Bitmap.Config.RGB_565).also { seekSvBmps[idx] = it }
-                                    try {
-                                        PixelCopy.request(sv, svSrc, svBmp, { result ->
-                                            if (result == PixelCopy.SUCCESS) seekSvResults[idx] = Pair(svBmp, dstRect)
-                                            finishSeekBatchIfDone()
-                                        }, mainHandler)
-                                    } catch (_: Throwable) {
-                                        finishSeekBatchIfDone()
-                                    }
+                                requestVideoBackdrop(
+                                    window = window,
+                                    uiRect = sRect,
+                                    screenRect = seekScreenRect,
+                                    targetBmp = targetSeekBmp,
+                                    curUiBmp = curSeekUiBmp,
+                                    svPool = seekSvBmps
+                                ) {
+                                    isSeekCopying = false
+                                    seekBackgroundSnapshot.value = targetSeekBmp
+                                    seekUseA = !seekUseA
                                 }
                             }
                         }
@@ -1594,7 +2232,7 @@ class MainHook : IXposedHookLoadPackage {
                         profileAvatar = { profileAvatarBitmap.value },
                         selectedTabIndex = { selectedTabIndex.intValue },
                         onTabSelected = { index: Int ->
-                            if (index == 1 && selectedTabIndex.intValue == 1) {
+                            if ((index == 0 || index == 1) && selectedTabIndex.intValue == index) {
                                 return@LiquidTikTokBar
                             }
                             selectedTabIndex.intValue = index
@@ -1638,7 +2276,8 @@ class MainHook : IXposedHookLoadPackage {
                         isDarkTheme = { isDarkTheme.value },
                         config = { configState.value },
                         inboxBadge = { inboxBadgeState.value },
-                        friendsBadge = { friendsBadgeState.value }
+                        friendsBadge = { friendsBadgeState.value },
+                        isVertical = { isVerticalBarState.value }
                     )
                 }
             }
@@ -1666,6 +2305,8 @@ class MainHook : IXposedHookLoadPackage {
             }
             popupWindow = pw
             activePopupWindow = pw
+            activeMainActivityRef = WeakReference(activity)
+            activeMainDecorView = WeakReference(decorView)
             activeComposeView = composeView
 
             if (container.isShown && decorView.windowToken != null && container.width > 0) {
@@ -1726,6 +2367,7 @@ class MainHook : IXposedHookLoadPackage {
                 animationStyle = 0
                 windowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL
             }
+            activeTopPopupWindow = topPopupWindow
 
             // Host AndroidLiquidGlass LiquidSlider in its own PopupWindow over video_seek_bar
             // Host LiquidTikTokSeekBar as a pass-through glass overlay over TikTok's native video_seek_bar
@@ -1760,6 +2402,7 @@ class MainHook : IXposedHookLoadPackage {
                 animationStyle = 0
                 windowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL
             }
+            activeSeekPopupWindow = seekPopupWindow
 
             Choreographer.getInstance().postFrameCallback(frameCallback)
             XposedBridge.log("[$TAG] Successfully attached Liquid Glass Nav Bar (PopupWindow) to TikTok!")
