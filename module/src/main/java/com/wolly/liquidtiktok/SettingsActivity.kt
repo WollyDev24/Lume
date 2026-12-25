@@ -893,7 +893,7 @@ private fun LumeHomeScreen(
             )
             Spacer(Modifier.height(4.dp))
             BasicText(
-                text = "${BuildConfig.VERSION_NAME} · Liquid Glass",
+                text = BuildConfig.VERSION_NAME,
                 style = TextStyle(
                     color = palette.subText,
                     fontSize = 13.sp,
@@ -2253,11 +2253,6 @@ private fun LumeAboutScreen(
                     .padding(vertical = 26.dp, horizontal = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                LumeLogoBadge(
-                    modifier = Modifier.size(72.dp),
-                    circular = true
-                )
-                Spacer(Modifier.height(14.dp))
                 BasicText(
                     text = "Lume",
                     style = TextStyle(
