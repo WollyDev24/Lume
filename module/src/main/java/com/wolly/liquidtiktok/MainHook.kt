@@ -88,6 +88,11 @@ class MainHook : IXposedHookLoadPackage {
         private var activeTopPopupWindow: PopupWindow? = null
         private var activeSeekPopupWindow: PopupWindow? = null
         private var activeMainDecorView: WeakReference<View>? = null
+        private val copyHandler: Handler by lazy {
+            val t = android.os.HandlerThread("LumePixelCopy", android.os.Process.THREAD_PRIORITY_DISPLAY)
+            t.start()
+            Handler(t.looper)
+        }
         private val cachedTabBitmaps = mutableStateListOf<Bitmap?>(null, null, null, null, null)
         private val cachedProfileAvatarBitmap = mutableStateOf<Bitmap?>(null)
 
@@ -600,8 +605,8 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun centerBitmapContent(src: Bitmap): Bitmap {
-        if (src.isRecycled || src.width <= 0 || src.height <= 0) return src
+    private fun centerBitmapContent(src: Bitmap): Bitmap? {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
         val w = src.width
         val h = src.height
         val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE) {
@@ -629,7 +634,7 @@ class MainHook : IXposedHookLoadPackage {
                 }
             }
             if (maxX < minX || maxY < minY) {
-                src
+                null
             } else {
                 val cx = (minX + maxX) / 2f
                 val cy = (minY + maxY) / 2f
@@ -882,6 +887,18 @@ class MainHook : IXposedHookLoadPackage {
             val railWidthPx = (76f * densityInit).toInt()
             val railHeightPx = (324f * densityInit).toInt()
             val isVerticalBarState = mutableStateOf(false)
+            val railPrefs = activity.getSharedPreferences(LiquidConfig.LOCAL_PREFS_NAME, Context.MODE_PRIVATE)
+            var railYFraction = railPrefs.getFloat("lume_rail_y_fraction", 0.5f).coerceIn(0f, 1f)
+            var railDragStartFraction = railYFraction
+            var railDragStartRawY = 0f
+            var latestTouchRawY = 0f
+            var railSnappedCenter = false
+            fun railSafeBounds(containerH: Int, density: Float): Triple<Int, Int, Int> {
+                val topSafePx = (72f * density).toInt()
+                val bottomSafePx = (156f * density).toInt()
+                val availH = (containerH - railHeightPx - topSafePx - bottomSafePx).coerceAtLeast(0)
+                return Triple(topSafePx, bottomSafePx, availH)
+            }
 
             val topTabTitles = mutableStateOf<List<String>>(emptyList())
             val selectedTopTabIndex = mutableIntStateOf(0)
@@ -921,6 +938,8 @@ class MainHook : IXposedHookLoadPackage {
             val seekSvBmps = arrayOfNulls<Bitmap>(4)
             var seekUseA = true
             var isSeekCopying = false
+            var lastUserTouchTime = 0L
+            var isNavInteracting = false
 
             fun updateIsDark(): Boolean {
                 // Feed (tab 0) and Camera/Create (tab 2) are ALWAYS dark mode (white icons) like native TikTok
@@ -1075,7 +1094,8 @@ class MainHook : IXposedHookLoadPackage {
                     cLoc[0]
                 }
                 val targetY = if (isSideRail) {
-                    cLoc[1] + ((container.height - railHeightPx) / 2).coerceAtLeast(0)
+                    val (topSafePx, _, availH) = railSafeBounds(container.height, densityPre)
+                    cLoc[1] + topSafePx + (availH * railYFraction).toInt()
                 } else {
                     cLoc[1] + container.height - container.paddingBottom - barHeightPx
                 }
@@ -1253,6 +1273,9 @@ class MainHook : IXposedHookLoadPackage {
                             }
                         }
                     }
+                    val decScreenLoc = IntArray(2)
+                    decorView.getLocationOnScreen(decScreenLoc)
+                    val screenBottom = decScreenLoc[1] + decorH
                     val spacerLoc = IntArray(2)
                     fun isSpacerLike(v: View): Boolean {
                         if (v is ViewGroup && v.childCount > 0) return false
@@ -1261,7 +1284,7 @@ class MainHook : IXposedHookLoadPackage {
                         if (decorW > 0 && v.width in 1 until decorW / 2) return false
                         if (decorH > 0) {
                             v.getLocationOnScreen(spacerLoc)
-                            if (spacerLoc[1] < decorH - 360) return false
+                            if (spacerLoc[1] < screenBottom - 360) return false
                         }
                         return true
                     }
@@ -1286,10 +1309,10 @@ class MainHook : IXposedHookLoadPackage {
                             !root.isClickable &&
                             root.visibility == View.VISIBLE &&
                             root.width >= decorW / 2 &&
-                            root.height in 80..220
+                            root.height in 40..240
                         ) {
                             root.getLocationOnScreen(spacerLoc)
-                            if (spacerLoc[1] >= decorH - 260 && spacerLoc[1] + root.height <= decorH - 10) {
+                            if (spacerLoc[1] >= screenBottom - 320 && spacerLoc[1] + root.height <= screenBottom + 8) {
                                 matched = true
                             }
                         }
@@ -1309,6 +1332,40 @@ class MainHook : IXposedHookLoadPackage {
                         }
                     }
                     collapseSpacersSinglePass(decorView)
+
+                    // Ensure Messages/Inbox lists flow cleanly behind the glass navbar with no bottom clip
+                    if (selectedTabIndex.intValue == 3) {
+                        fun unclipInboxLists(root: View) {
+                            if (root.visibility != View.VISIBLE) return
+                            if (isRecyclerViewClass(root) && root is ViewGroup) {
+                                if (root.clipToPadding) root.clipToPadding = false
+                                if (root.clipChildren) root.clipChildren = false
+                                var p = root.parent as? ViewGroup
+                                var depth = 0
+                                while (p != null && p !== decorView && p !== container && depth < 2) {
+                                    if (p.clipToPadding) p.clipToPadding = false
+                                    if (p.clipChildren) p.clipChildren = false
+                                    if (p.paddingBottom in 32..240) {
+                                        p.setPadding(p.paddingLeft, p.paddingTop, p.paddingRight, 0)
+                                    }
+                                    val plp = p.layoutParams as? ViewGroup.MarginLayoutParams
+                                    if (plp != null && plp.bottomMargin in 32..240) {
+                                        plp.bottomMargin = 0
+                                        p.layoutParams = plp
+                                    }
+                                    p = p.parent as? ViewGroup
+                                    depth++
+                                }
+                                return
+                            }
+                            if (root is ViewGroup) {
+                                for (ci in 0 until root.childCount) {
+                                    unclipInboxLists(root.getChildAt(ci))
+                                }
+                            }
+                        }
+                        unclipInboxLists(decorView)
+                    }
                 }
 
                 // 4c. Remove extra bottomMargin on Story progress bar containers (lkd/lkk) (video tabs only, throttled)
@@ -1414,6 +1471,7 @@ class MainHook : IXposedHookLoadPackage {
                                 override fun beforeHookedMethod(param: MethodHookParam) {
                                     if (param.thisObject !== decorView) return
                                     val ev = param.args[0] as? MotionEvent ?: return
+                                    lastUserTouchTime = SystemClock.uptimeMillis()
                                     when (ev.actionMasked) {
                                         MotionEvent.ACTION_DOWN -> {
                                             val v = activeVsb
@@ -1644,20 +1702,30 @@ class MainHook : IXposedHookLoadPackage {
 
                     // Extract & update authentic TikTok tab drawables
                     if (bar.childCount >= 5) {
-                        fun findImageView(v: View): ImageView? {
-                            if (v is ImageView && v.javaClass == ImageView::class.java && v.visibility == View.VISIBLE && v.drawable != null) return v
-                            if (v is ViewGroup) {
-                                for (ci in 0 until v.childCount) {
-                                    val found = findImageView(v.getChildAt(ci))
-                                    if (found != null) return found
+                        fun hasUsableDrawable(v: ImageView): Boolean {
+                            val d = v.drawable ?: return false
+                            return (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) ||
+                                (d.intrinsicWidth > 0 && d.intrinsicHeight > 0)
+                        }
+                        fun findBestImageView(root: View): ImageView? {
+                            var fallback: ImageView? = null
+                            fun walk(v: View): ImageView? {
+                                if (v is ImageView && v.visibility == View.VISIBLE && hasUsableDrawable(v)) {
+                                    if (v.javaClass == ImageView::class.java) return v
+                                    if (fallback == null) fallback = v
                                 }
+                                if (v is ViewGroup) {
+                                    for (ci in 0 until v.childCount) {
+                                        walk(v.getChildAt(ci))?.let { return it }
+                                    }
+                                }
+                                return null
                             }
-                            if (v is ImageView && v.visibility == View.VISIBLE && v.drawable != null) return v
-                            return null
+                            return walk(root) ?: fallback
                         }
                         for (i in 0 until 5) {
                             val child = bar.getChildAt(i) ?: continue
-                            val iv = findImageView(child) ?: continue
+                            val iv = findBestImageView(child) ?: continue
                             val d = iv.drawable ?: continue
                             val sel = child.isSelected
                             if (d !== lastDrawables[i] || sel != lastSelected[i] || tabBitmaps[i] == null) {
@@ -1678,7 +1746,7 @@ class MainHook : IXposedHookLoadPackage {
                                         b
                                     }
                                     val bmp = centerBitmapContent(rawBmp)
-                                    if (tabBitmaps[i] != bmp) {
+                                    if (bmp != null && tabBitmaps[i] != bmp) {
                                         tabBitmaps[i] = bmp
                                         cachedTabBitmaps[i] = bmp
                                     }
@@ -1790,9 +1858,20 @@ class MainHook : IXposedHookLoadPackage {
             var useA = true
             var isCopying = false
             var lastCopyTime = 0L
+            var lastTopCopyTime = 0L
+            var lastSeekCopyTime = 0L
+            var lastSeekReleaseTime = 0L
+            val compLoc = IntArray(2)
+            val decLoc = IntArray(2)
+            val topLoc = IntArray(2)
+            val sLoc = IntArray(2)
+            val svLoc = IntArray(2)
+            val compositeCanvas = android.graphics.Canvas()
+            val tmpSrcRect = Rect()
+            val tmpDstRect = Rect()
 
             fun allocSmallSvBmp(existing: Bitmap?, svW: Int, svH: Int): Bitmap {
-                val maxDim = 320f
+                val maxDim = 160f
                 val scale = minOf(1f, maxDim / maxOf(svW, svH).coerceAtLeast(1).toFloat())
                 val bw = (svW * scale).toInt().coerceAtLeast(16)
                 val bh = (svH * scale).toInt().coerceAtLeast(16)
@@ -1802,31 +1881,73 @@ class MainHook : IXposedHookLoadPackage {
                 return Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565)
             }
 
+            fun backdropScaleDiv(): Int {
+                val blurDp = configState.value.blurRadiusDp
+                return when {
+                    blurDp >= 6f -> 4
+                    blurDp >= 2f -> 3
+                    else -> 2
+                }
+            }
+
+            val cachedSurfaceViews = ArrayList<WeakReference<SurfaceView>>(4)
+            var lastSvScanTime = 0L
+            var lastSvScanTab = -1
+
+            fun scanSurfaceViews(root: View, out: MutableList<WeakReference<SurfaceView>>) {
+                if (!root.isShown) return
+                if (root is SurfaceView && root.width > 0 && root.height > 0) {
+                    if (out.size < 4) out.add(WeakReference(root))
+                    return
+                }
+                if (root is ViewGroup) {
+                    if (isRecyclerViewClass(root)) return
+                    for (ci in 0 until root.childCount) {
+                        scanSurfaceViews(root.getChildAt(ci), out)
+                    }
+                }
+            }
+
             fun collectIntersectingSurfaceViews(
                 root: View,
                 barScreenRect: Rect,
                 out: MutableList<Triple<Surface, RectF, Rect>>
             ) {
-                if (!root.isShown) return
-                if (root is SurfaceView && root.width > 0 && root.height > 0) {
-                    val targetSurface = getActiveVideoSurface(root)
+                val now = SystemClock.uptimeMillis()
+                val curTab = selectedTabIndex.intValue
+                val cacheInvalid = cachedSurfaceViews.isEmpty() ||
+                    curTab != lastSvScanTab ||
+                    (now - lastSvScanTime >= 250L) ||
+                    cachedSurfaceViews.any { ref ->
+                        val sv = ref.get()
+                        sv == null || !sv.isAttachedToWindow || !sv.isShown
+                    }
+                if (cacheInvalid) {
+                    cachedSurfaceViews.clear()
+                    scanSurfaceViews(root, cachedSurfaceViews)
+                    lastSvScanTime = now
+                    lastSvScanTab = curTab
+                }
+                for (ref in cachedSurfaceViews) {
+                    val sv = ref.get() ?: continue
+                    if (!sv.isShown || sv.width <= 0 || sv.height <= 0) continue
+                    val targetSurface = getActiveVideoSurface(sv)
                     if (targetSurface != null && targetSurface.isValid) {
-                        val svLoc = IntArray(2)
-                        root.getLocationOnScreen(svLoc)
+                        sv.getLocationOnScreen(svLoc)
                         val svLeft = svLoc[0]
                         val svTop = svLoc[1]
-                        val svRight = svLeft + root.width
-                        val svBottom = svTop + root.height
+                        val svRight = svLeft + sv.width
+                        val svBottom = svTop + sv.height
                         val iLeft = maxOf(barScreenRect.left, svLeft)
                         val iTop = maxOf(barScreenRect.top, svTop)
                         val iRight = minOf(barScreenRect.right, svRight)
                         val iBottom = minOf(barScreenRect.bottom, svBottom)
                         if (iLeft < iRight && iTop < iBottom && out.size < 4) {
                             val normCrop = RectF(
-                                ((iLeft - svLeft).toFloat() / root.width).coerceIn(0f, 1f),
-                                ((iTop - svTop).toFloat() / root.height).coerceIn(0f, 1f),
-                                ((iRight - svLeft).toFloat() / root.width).coerceIn(0f, 1f),
-                                ((iBottom - svTop).toFloat() / root.height).coerceIn(0f, 1f)
+                                ((iLeft - svLeft).toFloat() / sv.width).coerceIn(0f, 1f),
+                                ((iTop - svTop).toFloat() / sv.height).coerceIn(0f, 1f),
+                                ((iRight - svLeft).toFloat() / sv.width).coerceIn(0f, 1f),
+                                ((iBottom - svTop).toFloat() / sv.height).coerceIn(0f, 1f)
                             )
                             val dstRect = Rect(
                                 iLeft - barScreenRect.left,
@@ -1838,13 +1959,6 @@ class MainHook : IXposedHookLoadPackage {
                                 out.add(Triple(targetSurface, normCrop, dstRect))
                             }
                         }
-                    }
-                    return
-                }
-                if (root is ViewGroup) {
-                    if (isRecyclerViewClass(root)) return
-                    for (ci in 0 until root.childCount) {
-                        collectIntersectingSurfaceViews(root.getChildAt(ci), barScreenRect, out)
                     }
                 }
             }
@@ -1865,14 +1979,14 @@ class MainHook : IXposedHookLoadPackage {
                 }
 
                 // Fast zero-copy path when no SurfaceView intersects: PixelCopy directly into
-                // the (half-res) targetBmp with hardware downscaling, skipping curUiBmp + Canvas.
+                // the downscaled targetBmp off the main thread.
                 if (svTargets.isEmpty()) {
                     try {
                         PixelCopy.request(window, uiRect, targetBmp, { _ ->
-                            onComplete()
-                        }, mainHandler)
+                            mainHandler.post { onComplete() }
+                        }, copyHandler)
                     } catch (_: Throwable) {
-                        onComplete()
+                        mainHandler.post { onComplete() }
                     }
                     return
                 }
@@ -1886,32 +2000,35 @@ class MainHook : IXposedHookLoadPackage {
 
                 fun finishBatchIfDone() {
                     if (remaining.decrementAndGet() == 0) {
-                        val c = android.graphics.Canvas(targetBmp)
-                        c.drawColor(android.graphics.Color.BLACK)
+                        compositeCanvas.setBitmap(targetBmp)
+                        compositeCanvas.drawColor(android.graphics.Color.BLACK)
                         for (resTriple in svResults) {
                             if (resTriple != null) {
                                 val (bmp, normCrop, dstRect) = resTriple
-                                val srcRect = Rect(
+                                tmpSrcRect.set(
                                     (normCrop.left * bmp.width).toInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0)),
                                     (normCrop.top * bmp.height).toInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0)),
                                     (normCrop.right * bmp.width).toInt().coerceIn(1, bmp.width.coerceAtLeast(1)),
                                     (normCrop.bottom * bmp.height).toInt().coerceIn(1, bmp.height.coerceAtLeast(1))
                                 )
-                                if (srcRect.width() > 0 && srcRect.height() > 0) {
-                                    val scaledDst = Rect(
-                                        (dstRect.left * scaleX).toInt(),
-                                        (dstRect.top * scaleY).toInt(),
-                                        (dstRect.right * scaleX).toInt().coerceAtLeast((dstRect.left * scaleX).toInt() + 1),
-                                        (dstRect.bottom * scaleY).toInt().coerceAtLeast((dstRect.top * scaleY).toInt() + 1)
+                                if (tmpSrcRect.width() > 0 && tmpSrcRect.height() > 0) {
+                                    val dLeft = (dstRect.left * scaleX).toInt()
+                                    val dTop = (dstRect.top * scaleY).toInt()
+                                    tmpDstRect.set(
+                                        dLeft,
+                                        dTop,
+                                        (dstRect.right * scaleX).toInt().coerceAtLeast(dLeft + 1),
+                                        (dstRect.bottom * scaleY).toInt().coerceAtLeast(dTop + 1)
                                     )
-                                    c.drawBitmap(bmp, srcRect, scaledDst, smoothPaint)
+                                    compositeCanvas.drawBitmap(bmp, tmpSrcRect, tmpDstRect, smoothPaint)
                                 }
                             }
                         }
                         if (uiOk.get()) {
-                            c.drawBitmap(curUiBmp, 0f, 0f, null)
+                            compositeCanvas.drawBitmap(curUiBmp, 0f, 0f, null)
                         }
-                        onComplete()
+                        compositeCanvas.setBitmap(null)
+                        mainHandler.post { onComplete() }
                     }
                 }
 
@@ -1919,9 +2036,9 @@ class MainHook : IXposedHookLoadPackage {
                     PixelCopy.request(window, uiRect, curUiBmp, { result ->
                         if (result == PixelCopy.SUCCESS) uiOk.set(true)
                         finishBatchIfDone()
-                    }, mainHandler)
+                    }, copyHandler)
                 } catch (_: Throwable) {
-                    finishBatchIfDone()
+                    copyHandler.post { finishBatchIfDone() }
                 }
 
                 for (idx in svTargets.indices) {
@@ -1942,16 +2059,15 @@ class MainHook : IXposedHookLoadPackage {
                                 }
                             }
                             finishBatchIfDone()
-                        }, mainHandler)
+                        }, copyHandler)
                     } catch (t: Throwable) {
-                        finishBatchIfDone()
+                        copyHandler.post { finishBatchIfDone() }
                     }
                 }
             }
 
             lateinit var composeView: ComposeView
 
-            var frameCount = 0
             var lastCopyTabIndex = -1
             var lastTabSwitchTime = 0L
             val frameCallback = object : Choreographer.FrameCallback {
@@ -1959,9 +2075,6 @@ class MainHook : IXposedHookLoadPackage {
                     val window = activity.window
                     val isAttached = composeView.isAttachedToWindow
                     val isVisible = composeView.visibility == View.VISIBLE && composeView.isShown
-                    if (frameCount++ % 60 == 0) {
-                        Log.i(TAG, "FrameCheck: attached=$isAttached, shown=${composeView.isShown}, w=${composeView.width}, h=${composeView.height}, isCopying=$isCopying")
-                    }
                     if (isAttached && isVisible && window != null && composeView.width > 0 && composeView.height > 0) {
                         val now = SystemClock.uptimeMillis()
                         if (now - lastConfigCheckTime >= 500) {
@@ -2036,18 +2149,18 @@ class MainHook : IXposedHookLoadPackage {
                             lastTabSwitchTime = now
                         }
                         val inSwitchBurst = (now - lastTabSwitchTime) < 450L
+                        val inTouchOrFling = (now - lastUserTouchTime) < 1200L
                         val copyIntervalMs = when {
-                            tabForCopy == 0 || tabForCopy == 1 -> 16L
-                            inSwitchBurst -> 33L
-                            tabForCopy == 4 -> 250L
+                            isNavInteracting -> 33L
+                            tabForCopy == 0 || tabForCopy == 1 -> 12L
+                            inSwitchBurst || inTouchOrFling -> 12L
+                            tabForCopy == 4 -> 120L
                             else -> 33L
                         }
                         if ((now - lastCopyTime >= copyIntervalMs) && !isCopying) {
                             val decorW = window.decorView.width
                             val decorH = window.decorView.height
                             val density = activity.resources.displayMetrics.density
-                            val compLoc = IntArray(2)
-                            val decLoc = IntArray(2)
                             composeView.getLocationOnScreen(compLoc)
                             window.decorView.getLocationOnScreen(decLoc)
 
@@ -2065,8 +2178,9 @@ class MainHook : IXposedHookLoadPackage {
                             if (rect.width() > 0 && rect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isCopying = true
                                 lastCopyTime = now
-                                val bw = (rect.width() / 2).coerceAtLeast(16)
-                                val bh = (rect.height() / 2).coerceAtLeast(16)
+                                val div = backdropScaleDiv()
+                                val bw = (rect.width() / div).coerceAtLeast(24)
+                                val bh = (rect.height() / div).coerceAtLeast(16)
                                 val targetBmp = if (useA) {
                                     bmpA?.takeIf { it.width == bw && it.height == bh }
                                         ?: Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565).also { bmpA = it }
@@ -2100,12 +2214,10 @@ class MainHook : IXposedHookLoadPackage {
                         }
 
                         val tcv = topComposeView
-                        if (topPopupWindow?.isShowing == true && tcv != null && tcv.isAttachedToWindow && tcv.isShown && !isTopCopying && now - lastCopyTime >= 0) {
+                        if (topPopupWindow?.isShowing == true && tcv != null && tcv.isAttachedToWindow && tcv.isShown && !isTopCopying && (tabForCopy == 0 || tabForCopy == 1) && (now - lastTopCopyTime >= 12L)) {
                             val decorW = window.decorView.width
                             val decorH = window.decorView.height
                             val density = activity.resources.displayMetrics.density
-                            val topLoc = IntArray(2)
-                            val decLoc = IntArray(2)
                             tcv.getLocationOnScreen(topLoc)
                             window.decorView.getLocationOnScreen(decLoc)
 
@@ -2118,8 +2230,10 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (tRect.width() > 0 && tRect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isTopCopying = true
-                                val tbw = (tRect.width() / 2).coerceAtLeast(16)
-                                val tbh = (tRect.height() / 2).coerceAtLeast(16)
+                                lastTopCopyTime = now
+                                val div = backdropScaleDiv()
+                                val tbw = (tRect.width() / div).coerceAtLeast(24)
+                                val tbh = (tRect.height() / div).coerceAtLeast(16)
                                 val targetTopBmp = if (topUseA) {
                                     topBmpA?.takeIf { it.width == tbw && it.height == tbh }
                                         ?: Bitmap.createBitmap(tbw, tbh, Bitmap.Config.RGB_565).also { topBmpA = it }
@@ -2151,13 +2265,15 @@ class MainHook : IXposedHookLoadPackage {
                             }
                         }
 
+                        if (isSeekPressedState.value) {
+                            lastSeekReleaseTime = now
+                        }
+                        val seekBackdropNeeded = isSeekPressedState.value || (now - lastSeekReleaseTime < 300L)
                         val scv = seekComposeView
-                        if (seekPopupWindow?.isShowing == true && scv != null && scv.isAttachedToWindow && scv.isShown && !isSeekCopying && now - lastCopyTime >= 0) {
+                        if (seekPopupWindow?.isShowing == true && scv != null && scv.isAttachedToWindow && scv.isShown && !isSeekCopying && seekBackdropNeeded && (now - lastSeekCopyTime >= 12L)) {
                             val decorW = window.decorView.width
                             val decorH = window.decorView.height
                             val density = activity.resources.displayMetrics.density
-                            val sLoc = IntArray(2)
-                            val decLoc = IntArray(2)
                             scv.getLocationOnScreen(sLoc)
                             window.decorView.getLocationOnScreen(decLoc)
 
@@ -2170,8 +2286,10 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (sRect.width() > 0 && sRect.height() > 0 && decorW > 0 && decorH > 0) {
                                 isSeekCopying = true
-                                val sbw = (sRect.width() / 2).coerceAtLeast(16)
-                                val sbh = (sRect.height() / 2).coerceAtLeast(16)
+                                lastSeekCopyTime = now
+                                val div = backdropScaleDiv()
+                                val sbw = (sRect.width() / div).coerceAtLeast(24)
+                                val sbh = (sRect.height() / div).coerceAtLeast(16)
                                 val targetSeekBmp = if (seekUseA) {
                                     seekBmpA?.takeIf { it.width == sbw && it.height == sbh }
                                         ?: Bitmap.createBitmap(sbw, sbh, Bitmap.Config.RGB_565).also { seekBmpA = it }
@@ -2214,6 +2332,7 @@ class MainHook : IXposedHookLoadPackage {
 
                 // Disallow parent (ViewPager / Video player) from stealing touch / drag events
                 setOnTouchListener { v, event ->
+                    latestTouchRawY = event.rawY
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN,
                         MotionEvent.ACTION_MOVE -> {
@@ -2288,7 +2407,47 @@ class MainHook : IXposedHookLoadPackage {
                         config = { configState.value },
                         inboxBadge = { inboxBadgeState.value },
                         friendsBadge = { friendsBadgeState.value },
-                        isVertical = { isVerticalBarState.value }
+                        isVertical = { isVerticalBarState.value },
+                        onInteractingChanged = { interacting -> isNavInteracting = interacting },
+                        onRailDragStart = {
+                            railDragStartRawY = latestTouchRawY
+                            railDragStartFraction = railYFraction
+                            railSnappedCenter = kotlin.math.abs(railYFraction - 0.5f) < 0.025f
+                        },
+                        onRailDragMove = {
+                            val c = container
+                            val (topSafePx, _, availHRaw) = railSafeBounds(c.height, activity.resources.displayMetrics.density)
+                            val availH = availHRaw.coerceAtLeast(1)
+                            val deltaRawY = latestTouchRawY - railDragStartRawY
+                            val rawFrac = (railDragStartFraction + deltaRawY / availH.toFloat()).coerceIn(0f, 1f)
+                            if (kotlin.math.abs(rawFrac - 0.5f) < 0.025f) {
+                                railYFraction = 0.5f
+                                if (!railSnappedCenter) {
+                                    railSnappedCenter = true
+                                    if (configState.value.hapticFeedback) {
+                                        activeComposeView?.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                }
+                            } else {
+                                railYFraction = rawFrac
+                                railSnappedCenter = false
+                            }
+                            lastUserTouchTime = SystemClock.uptimeMillis()
+                            val pw = popupWindow
+                            if (pw != null && pw.isShowing) {
+                                c.getLocationOnScreen(decLoc)
+                                val newY = decLoc[1] + topSafePx + (availHRaw * railYFraction).toInt()
+                                if (newY != lastPopupY) {
+                                    try {
+                                        pw.update(lastPopupX, newY, lastPopupW, lastPopupH)
+                                        lastPopupY = newY
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                        },
+                        onRailDragEnd = {
+                            railPrefs.edit().putFloat("lume_rail_y_fraction", railYFraction).apply()
+                        }
                     )
                 }
             }
@@ -2313,6 +2472,12 @@ class MainHook : IXposedHookLoadPackage {
                 setBackgroundDrawable(null)
                 animationStyle = 0
                 windowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL
+                setTouchInterceptor { _, event ->
+                    if (event != null) {
+                        latestTouchRawY = event.rawY
+                    }
+                    false
+                }
             }
             popupWindow = pw
             activePopupWindow = pw

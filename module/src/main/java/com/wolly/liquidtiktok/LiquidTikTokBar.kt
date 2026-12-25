@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,16 +51,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.paint
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
@@ -98,6 +101,7 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
@@ -111,6 +115,33 @@ private class SliceBackdrop(
 ) : Backdrop {
     override val isCoordinatesDependent: Boolean = false
 
+    private var cachedBmpA: Bitmap? = null
+    private var cachedImgA: ImageBitmap? = null
+    private var cachedBmpB: Bitmap? = null
+    private var cachedImgB: ImageBitmap? = null
+
+    private fun imageFor(bmp: Bitmap): ImageBitmap {
+        if (bmp === cachedBmpA) {
+            cachedImgA?.let { return it }
+        } else if (bmp === cachedBmpB) {
+            cachedImgB?.let { return it }
+        }
+        val img = bmp.asImageBitmap()
+        if (cachedBmpA == null || cachedBmpA?.isRecycled == true) {
+            cachedBmpA = bmp
+            cachedImgA = img
+        } else if (cachedBmpB == null || cachedBmpB?.isRecycled == true) {
+            cachedBmpB = bmp
+            cachedImgB = img
+        } else {
+            cachedBmpA = cachedBmpB
+            cachedImgA = cachedImgB
+            cachedBmpB = bmp
+            cachedImgB = img
+        }
+        return img
+    }
+
     override fun DrawScope.drawBackdrop(
         density: Density,
         coordinates: LayoutCoordinates?,
@@ -122,11 +153,11 @@ private class SliceBackdrop(
             return
         }
 
+        val img = imageFor(bmp)
         val slice = sliceProvider?.invoke(size)
-        drawRect(if (dark()) Color(0xFF141414) else Color(0xFFE8E8E8))
         if (slice == null) {
             drawImage(
-                image = bmp.asImageBitmap(),
+                image = img,
                 srcOffset = IntOffset.Zero,
                 srcSize = IntSize(bmp.width, bmp.height),
                 dstOffset = IntOffset.Zero,
@@ -139,7 +170,7 @@ private class SliceBackdrop(
             val srcW = (widthFraction * bmpW).toInt().coerceIn(1, bmp.width - srcX)
 
             drawImage(
-                image = bmp.asImageBitmap(),
+                image = img,
                 srcOffset = IntOffset(srcX, 0),
                 srcSize = IntSize(srcW, bmp.height),
                 dstOffset = IntOffset.Zero,
@@ -162,6 +193,10 @@ fun LiquidTikTokBar(
     inboxBadge: () -> String? = { null },
     friendsBadge: () -> String? = { null },
     isVertical: () -> Boolean = { false },
+    onInteractingChanged: (Boolean) -> Unit = {},
+    onRailDragStart: () -> Unit = {},
+    onRailDragMove: () -> Unit = {},
+    onRailDragEnd: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val dark = isDarkTheme()
@@ -181,10 +216,14 @@ fun LiquidTikTokBar(
         mutableIntStateOf(selectedTabIndex())
     }
 
-    // Direct 1:1 real-time drag tracking animatables
+    // Direct 1:1 real-time drag tracking animatables (synchronous drag state avoids coroutine/mutex lag)
     val valueAnim = remember { Animatable(selectedTabIndex().toFloat()) }
+    var isUserDragging by remember { mutableStateOf(false) }
+    val dragValueState = remember { mutableFloatStateOf(selectedTabIndex().toFloat()) }
+    var activeAnimJob by remember { mutableStateOf<Job?>(null) }
     val pressProgressAnim = remember { Animatable(0f) }
     val scaleAnim = remember { Animatable(1f) }
+    val railMoveScaleAnim = remember { Animatable(1f) }
     val motionRefractionAnim = remember { Animatable(0f) }
     val springSpec = remember { spring<Float>(dampingRatio = 0.72f, stiffness = 750f) }
 
@@ -207,7 +246,12 @@ fun LiquidTikTokBar(
         BoxWithConstraints(
             modifier = modifier
                 .fillMaxSize()
-                .padding(8.dp),
+                .padding(8.dp)
+                .graphicsLayer {
+                    val ms = railMoveScaleAnim.value
+                    scaleX = ms
+                    scaleY = ms
+                },
             contentAlignment = Alignment.TopCenter
         ) {
             val density = LocalDensity.current
@@ -226,21 +270,57 @@ fun LiquidTikTokBar(
                             currentView.parent?.requestDisallowInterceptTouchEvent(true)
 
                             val startY = down.position.y
-                            val initialVal = valueAnim.value
+                            activeAnimJob?.cancel()
+                            onInteractingChanged(true)
+                            val initialVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                             var isDragging = false
+                            var isRepositioningRail = false
+                            val downUptimeMs = android.os.SystemClock.uptimeMillis()
+                            val longPressMs = 320L
                             var lastHapticTab = initialVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                             val touchSlop = viewConfiguration.touchSlop
 
-                            animationScope.launch {
+                            activeAnimJob = animationScope.launch {
                                 launch { pressProgressAnim.animateTo(1f, spring(1f, 800f)) }
                                 launch { scaleAnim.animateTo(1.08f, spring(0.7f, 500f)) }
                             }
 
                             while (true) {
-                                val event = awaitPointerEvent()
+                                val event = if (!isDragging && !isRepositioningRail) {
+                                    val remaining = (downUptimeMs + longPressMs) - android.os.SystemClock.uptimeMillis()
+                                    this.withTimeoutOrNull(remaining.coerceAtLeast(1L)) {
+                                        awaitPointerEvent()
+                                    }
+                                } else {
+                                    awaitPointerEvent()
+                                }
+
+                                if (event == null) {
+                                    // Stationary hold reached long-press threshold -> enter rail reposition mode
+                                    isRepositioningRail = true
+                                    onInteractingChanged(false)
+                                    if (config().hapticFeedback) {
+                                        currentView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    }
+                                    onRailDragStart()
+                                    activeAnimJob?.cancel()
+                                    activeAnimJob = animationScope.launch {
+                                        launch { railMoveScaleAnim.animateTo(1.04f, spring(0.75f, 600f)) }
+                                        launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
+                                        launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
+                                    }
+                                    continue
+                                }
+
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (change.changedToUpIgnoreConsumed()) {
                                     break
+                                }
+
+                                if (isRepositioningRail) {
+                                    change.consume()
+                                    onRailDragMove()
+                                    continue
                                 }
 
                                 val dy = change.position.y - startY
@@ -262,47 +342,67 @@ fun LiquidTikTokBar(
                                             currentView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                         }
                                     }
-                                    animationScope.launch {
-                                        valueAnim.snapTo(nextVal)
-                                    }
+                                    isUserDragging = true
+                                    dragValueState.floatValue = nextVal
                                 }
                             }
 
                             currentView.parent?.requestDisallowInterceptTouchEvent(false)
+                            onInteractingChanged(false)
 
+                            if (isRepositioningRail) {
+                                onRailDragEnd()
+                                activeAnimJob?.cancel()
+                                activeAnimJob = animationScope.launch {
+                                    railMoveScaleAnim.animateTo(1f, spring(0.75f, 600f))
+                                }
+                                return@awaitEachGesture
+                            }
+
+                            val releaseVal = if (isDragging) dragValueState.floatValue else valueAnim.value
                             val targetIndex = if (isDragging) {
-                                valueAnim.value.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                                releaseVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                             } else {
                                 val tapY = (startY - verticalPadPx).coerceAtLeast(0f)
                                 (tapY / tabHeight).toInt().fastCoerceIn(0, tabsCount - 1)
                             }
 
-                            val isMovingToOtherTab = (targetIndex != currentIndex)
+                            val prevIndex = currentIndex
+                            val isMovingToOtherTab = (targetIndex != prevIndex)
                             val wasMovingOrDragging = isDragging || isMovingToOtherTab
                             if (!isDragging && isMovingToOtherTab && config().hapticFeedback) {
                                 currentView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                             }
 
                             currentIndex = targetIndex
-                            animationScope.launch {
-                                launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
-                                launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
-                                if (wasMovingOrDragging) {
-                                    launch {
-                                        if (motionRefractionAnim.value < 0.5f) {
-                                            motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
-                                        }
+                            activeAnimJob?.cancel()
+                            activeAnimJob = animationScope.launch {
+                                try {
+                                    if (isDragging) {
+                                        valueAnim.snapTo(releaseVal)
+                                        isUserDragging = false
                                     }
-                                    launch {
+                                    launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
+                                    launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
+                                    if (wasMovingOrDragging) {
+                                        if (!isDragging && motionRefractionAnim.value < 0.5f) {
+                                            launch {
+                                                motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
+                                            }
+                                        }
                                         valueAnim.animateTo(targetIndex.toFloat(), springSpec)
                                         motionRefractionAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 400f))
+                                    } else {
+                                        launch { valueAnim.animateTo(targetIndex.toFloat(), springSpec) }
+                                        motionRefractionAnim.animateTo(0f, spring(1f, 800f))
                                     }
-                                } else {
-                                    launch { valueAnim.animateTo(targetIndex.toFloat(), springSpec) }
-                                    launch { motionRefractionAnim.animateTo(0f, spring(1f, 800f)) }
+                                } finally {
+                                    isUserDragging = false
                                 }
                             }
-                            onTabSelected(targetIndex)
+                            if (!isDragging || targetIndex != prevIndex) {
+                                onTabSelected(targetIndex)
+                            }
                         }
                     }
             )
@@ -381,7 +481,7 @@ fun LiquidTikTokBar(
                 Modifier
                     .padding(horizontal = 4.dp, vertical = verticalPad)
                     .graphicsLayer {
-                        val currentVal = valueAnim.value
+                        val currentVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                         translationY = currentVal * tabHeight
                         val s = scaleAnim.value
                         val p = pressProgressAnim.value
@@ -448,13 +548,14 @@ fun LiquidTikTokBar(
             )
 
             // 4. Crisp icons clipped strictly outside the vertical pill capsule
+            val verticalPillClipPath = remember { Path() }
             Column(
                 Modifier
                     .padding(vertical = verticalPad)
                     .width(60.dp)
                     .fillMaxHeight()
                     .drawWithContent {
-                        val currentVal = valueAnim.value
+                        val currentVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                         val pillTop = currentVal * tabHeight
                         val s = scaleAnim.value
                         val p = pressProgressAnim.value
@@ -467,22 +568,17 @@ fun LiquidTikTokBar(
                         val pillCenterY = pillTop + tabHeight / 2f
                         val r = minOf(pillW, pillH) / 2f
 
-                        val barPath = Path().apply {
-                            addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
-                        }
-                        val pillPath = Path().apply {
-                            addRoundRect(
-                                RoundRect(
-                                    left = pillCenterX - pillW / 2f,
-                                    top = pillCenterY - pillH / 2f,
-                                    right = pillCenterX + pillW / 2f,
-                                    bottom = pillCenterY + pillH / 2f,
-                                    cornerRadius = CornerRadius(r, r)
-                                )
+                        verticalPillClipPath.rewind()
+                        verticalPillClipPath.addRoundRect(
+                            RoundRect(
+                                left = pillCenterX - pillW / 2f,
+                                top = pillCenterY - pillH / 2f,
+                                right = pillCenterX + pillW / 2f,
+                                bottom = pillCenterY + pillH / 2f,
+                                cornerRadius = CornerRadius(r, r)
                             )
-                        }
-                        val outsidePillPath = Path.combine(PathOperation.Difference, barPath, pillPath)
-                        clipPath(outsidePillPath) {
+                        )
+                        clipPath(verticalPillClipPath, clipOp = ClipOp.Difference) {
                             this@drawWithContent.drawContent()
                         }
                     },
@@ -529,12 +625,14 @@ fun LiquidTikTokBar(
                         currentView.parent?.requestDisallowInterceptTouchEvent(true)
 
                         val startX = down.position.x
-                        val initialVal = valueAnim.value
+                        activeAnimJob?.cancel()
+                        onInteractingChanged(true)
+                        val initialVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                         var isDragging = false
                         var lastHapticTab = initialVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                         val touchSlop = viewConfiguration.touchSlop
 
-                        val pressJob = animationScope.launch {
+                        activeAnimJob = animationScope.launch {
                             launch { pressProgressAnim.animateTo(1f, spring(1f, 800f)) }
                             launch { scaleAnim.animateTo(1.08f, spring(0.7f, 500f)) }
                         }
@@ -565,16 +663,17 @@ fun LiquidTikTokBar(
                                         currentView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                     }
                                 }
-                                animationScope.launch {
-                                    valueAnim.snapTo(nextVal)
-                                }
+                                isUserDragging = true
+                                dragValueState.floatValue = nextVal
                             }
                         }
 
                         currentView.parent?.requestDisallowInterceptTouchEvent(false)
+                        onInteractingChanged(false)
 
+                        val releaseVal = if (isDragging) dragValueState.floatValue else valueAnim.value
                         val targetIndex = if (isDragging) {
-                            valueAnim.value.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                            releaseVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                         } else {
                             val tapX = (startX - horizontalPadPx).coerceAtLeast(0f)
                             val tapTab = if (isLtr) {
@@ -585,32 +684,42 @@ fun LiquidTikTokBar(
                             tapTab.fastCoerceIn(0, tabsCount - 1)
                         }
 
-                        val isMovingToOtherTab = (targetIndex != currentIndex)
+                        val prevIndex = currentIndex
+                        val isMovingToOtherTab = (targetIndex != prevIndex)
                         val wasMovingOrDragging = isDragging || isMovingToOtherTab
                         if (!isDragging && isMovingToOtherTab && config().hapticFeedback) {
                             currentView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                         }
 
                         currentIndex = targetIndex
-                        animationScope.launch {
-                            launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
-                            launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
-                            if (wasMovingOrDragging) {
-                                launch {
-                                    if (motionRefractionAnim.value < 0.5f) {
-                                        motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
-                                    }
+                        activeAnimJob?.cancel()
+                        activeAnimJob = animationScope.launch {
+                            try {
+                                if (isDragging) {
+                                    valueAnim.snapTo(releaseVal)
+                                    isUserDragging = false
                                 }
-                                launch {
+                                launch { pressProgressAnim.animateTo(0f, spring(1f, 800f)) }
+                                launch { scaleAnim.animateTo(1f, spring(0.7f, 500f)) }
+                                if (wasMovingOrDragging) {
+                                    if (!isDragging && motionRefractionAnim.value < 0.5f) {
+                                        launch {
+                                            motionRefractionAnim.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 800f))
+                                        }
+                                    }
                                     valueAnim.animateTo(targetIndex.toFloat(), springSpec)
                                     motionRefractionAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 400f))
+                                } else {
+                                    launch { valueAnim.animateTo(targetIndex.toFloat(), springSpec) }
+                                    motionRefractionAnim.animateTo(0f, spring(1f, 800f))
                                 }
-                            } else {
-                                launch { valueAnim.animateTo(targetIndex.toFloat(), springSpec) }
-                                launch { motionRefractionAnim.animateTo(0f, spring(1f, 800f)) }
+                            } finally {
+                                isUserDragging = false
                             }
                         }
-                        onTabSelected(targetIndex)
+                        if (!isDragging || targetIndex != prevIndex) {
+                            onTabSelected(targetIndex)
+                        }
                     }
                 }
         )
@@ -696,7 +805,7 @@ fun LiquidTikTokBar(
             Modifier
                 .padding(horizontal = horizontalPad, vertical = 2f.dp)
                 .graphicsLayer {
-                    val currentVal = valueAnim.value
+                    val currentVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                     translationX =
                         if (isLtr) currentVal * tabWidth
                         else (tabsCount - 1f - currentVal) * tabWidth
@@ -769,13 +878,14 @@ fun LiquidTikTokBar(
 
         // 4. Visible Icons outside the sliding pill: clipped strictly outside the pill capsule
         // so icons never fade early before the pill arrives and never duplicate inside the pill!
+        val horizontalPillClipPath = remember { Path() }
         Row(
             Modifier
                 .padding(horizontal = horizontalPad)
                 .height(48f.dp)
                 .fillMaxWidth()
                 .drawWithContent {
-                    val currentVal = valueAnim.value
+                    val currentVal = if (isUserDragging) dragValueState.floatValue else valueAnim.value
                     val pillLeft = if (isLtr) currentVal * tabWidth else (tabsCount - 1f - currentVal) * tabWidth
                     val s = scaleAnim.value
                     val p = pressProgressAnim.value
@@ -788,22 +898,17 @@ fun LiquidTikTokBar(
                     val pillCenterY = size.height / 2f
                     val r = pillH / 2f
 
-                    val barPath = Path().apply {
-                        addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
-                    }
-                    val pillPath = Path().apply {
-                        addRoundRect(
-                            RoundRect(
-                                left = pillCenterX - pillW / 2f,
-                                top = pillCenterY - pillH / 2f,
-                                right = pillCenterX + pillW / 2f,
-                                bottom = pillCenterY + pillH / 2f,
-                                cornerRadius = CornerRadius(r, r)
-                            )
+                    horizontalPillClipPath.rewind()
+                    horizontalPillClipPath.addRoundRect(
+                        RoundRect(
+                            left = pillCenterX - pillW / 2f,
+                            top = pillCenterY - pillH / 2f,
+                            right = pillCenterX + pillW / 2f,
+                            bottom = pillCenterY + pillH / 2f,
+                            cornerRadius = CornerRadius(r, r)
                         )
-                    }
-                    val outsidePillPath = Path.combine(PathOperation.Difference, barPath, pillPath)
-                    clipPath(outsidePillPath) {
+                    )
+                    clipPath(horizontalPillClipPath, clipOp = ClipOp.Difference) {
                         this@drawWithContent.drawContent()
                     }
                 },
@@ -1039,8 +1144,9 @@ private fun RowScope.TikTokAvatarTab(
                     shape = CircleShape
                 )
         ) {
+            val avatarImg = remember(avatar) { avatar.asImageBitmap() }
             Image(
-                bitmap = avatar.asImageBitmap(),
+                bitmap = avatarImg,
                 contentDescription = "Profile",
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -1128,8 +1234,9 @@ private fun RowScope.TikTokNavTab(
                         contentAlignment = Alignment.Center
                     ) {
                         if (bitmap != null && !bitmap.isRecycled) {
+                            val iconImg = remember(bitmap) { bitmap.asImageBitmap() }
                             Image(
-                                bitmap = bitmap.asImageBitmap(),
+                                bitmap = iconImg,
                                 contentDescription = null,
                                 colorFilter = ColorFilter.tint(contentColor),
                                 modifier = Modifier.fillMaxSize()
@@ -1202,8 +1309,9 @@ private fun RowScope.TikTokCreateTab(
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null && !bitmap.isRecycled) {
+                val iconImg = remember(bitmap) { bitmap.asImageBitmap() }
                 Image(
-                    bitmap = bitmap.asImageBitmap(),
+                    bitmap = iconImg,
                     contentDescription = "Create",
                     modifier = Modifier.size(40.dp)
                 )
@@ -1549,6 +1657,7 @@ fun LiquidTikTokTopBar(
                 )
 
                 // Crisp foreground labels clipped strictly OUTSIDE the sliding pill capsule (zero double-refraction)
+                val topPillClipPath = remember { Path() }
                 Row(
                     Modifier
                         .padding(horizontal = horizontalPad)
@@ -1568,24 +1677,17 @@ fun LiquidTikTokTopBar(
                             val pillCenterY = size.height / 2f
                             val r = pillH / 2f
 
-                            val barPath = Path().apply {
-                                addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
-                            }
-                            val pillPath = Path().apply {
-                                addRoundRect(
-                                    RoundRect(
-                                        left = pillCenterX - pillW / 2f,
-                                        top = pillCenterY - pillH / 2f,
-                                        right = pillCenterX + pillW / 2f,
-                                        bottom = pillCenterY + pillH / 2f,
-                                        cornerRadius = CornerRadius(r, r)
-                                    )
+                            topPillClipPath.rewind()
+                            topPillClipPath.addRoundRect(
+                                RoundRect(
+                                    left = pillCenterX - pillW / 2f,
+                                    top = pillCenterY - pillH / 2f,
+                                    right = pillCenterX + pillW / 2f,
+                                    bottom = pillCenterY + pillH / 2f,
+                                    cornerRadius = CornerRadius(r, r)
                                 )
-                            }
-                            val outsidePath = Path().apply {
-                                op(barPath, pillPath, PathOperation.Difference)
-                            }
-                            clipPath(outsidePath) {
+                            )
+                            clipPath(topPillClipPath, clipOp = ClipOp.Difference) {
                                 this@drawWithContent.drawContent()
                             }
                         },
@@ -1713,29 +1815,33 @@ fun LiquidTikTokSeekBar(
     ) {
         val trackWidth = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
-        val frac = progress().coerceIn(0f, 1f)
         val trackHeight = (2.5f + 3.5f * pressAnim.value).dp
 
-        Box(Modifier.layerBackdrop(trackBackdrop)) {
-            Box(
-                Modifier
-                    .clip(Capsule())
-                    .background(trackColor)
-                    .height(trackHeight)
-                    .fillMaxWidth()
-            )
-            Box(
-                Modifier
-                    .clip(Capsule())
-                    .background(accentColor)
-                    .height(trackHeight)
-                    .fillMaxWidth(frac)
-            )
-        }
+        Box(
+            Modifier
+                .layerBackdrop(trackBackdrop)
+                .fillMaxWidth()
+                .height(trackHeight)
+                .clip(Capsule())
+                .drawBehind {
+                    drawRect(trackColor)
+                    val frac = progress().coerceIn(0f, 1f)
+                    if (frac > 0f) {
+                        val activeW = size.width * frac
+                        val startX = if (isLtr) 0f else size.width - activeW
+                        drawRect(
+                            color = accentColor,
+                            topLeft = Offset(startX, 0f),
+                            size = Size(activeW, size.height)
+                        )
+                    }
+                }
+        )
 
         Box(
             Modifier
                 .graphicsLayer {
+                    val frac = progress().coerceIn(0f, 1f)
                     val minTx = -size.width / 2f + size.width * 0.25f * pressAnim.value
                     val maxTx = trackWidth - size.width / 2f - size.width * 0.25f * pressAnim.value
                     val tx = (-size.width / 2f + trackWidth * frac).fastCoerceIn(minTx, maxTx)
@@ -1746,12 +1852,16 @@ fun LiquidTikTokSeekBar(
                     shape = { Capsule() },
                     effects = {
                         val p = pressAnim.value
-                        blur(8f.dp.toPx() * (1f - p))
-                        lens(
-                            10f.dp.toPx() * p,
-                            14f.dp.toPx() * p,
-                            chromaticAberration = true
-                        )
+                        if (p > 0.01f && p < 0.99f) {
+                            blur(8f.dp.toPx() * (1f - p))
+                        }
+                        if (p > 0.01f) {
+                            lens(
+                                10f.dp.toPx() * p,
+                                14f.dp.toPx() * p,
+                                chromaticAberration = true
+                            )
+                        }
                     },
                     highlight = {
                         val p = pressAnim.value

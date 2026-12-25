@@ -2229,7 +2229,7 @@
       "name": "Change app name",
       "description": "Shows a name you choose under the app icon, so the patched TikTok is easy to tell apart from another copy. Type the name in this patch's options. Inside the app it still says TikTok.",
       "category": "Interface",
-      "use": false,
+      "use": true,
       "dependencies": [
         "Patch"
       ],
@@ -2292,7 +2292,7 @@
           "description": "The name shown under the app icon, up to 50 characters.",
           "required": true,
           "type": "kotlin.String",
-          "default": "Hushfeed",
+          "default": "Lume",
           "values": null
         }
       ]
@@ -3438,7 +3438,7 @@
       "name": "Custom launcher icon",
       "description": "Gives TikTok's home screen icon a themed version that takes your wallpaper's color on Android 13 and up. The options can also make it black, plain, Material You, any background color or your own picture, and put Hushfeed's H in the status bar. Only patching again without it puts the old icons back.",
       "category": "Interface",
-      "use": false,
+      "use": true,
       "dependencies": [
         "BytecodePatch",
         "Patch"
@@ -3478,13 +3478,14 @@
           "description": "TikTok colors keeps the icon as it is. Black background puts TikTok's note on pure black, and the two plain styles draw only the note in one color. Material You colors the note and its background from your wallpaper on Android 12 and up, light or dark with the system, even with themed icons off, and is white on black before that. Every style gets the themed icon.",
           "required": true,
           "type": "kotlin.String",
-          "default": "tiktok",
+          "default": "lume",
           "values": {
             "TikTok colors": "tiktok",
             "Black background": "black",
             "White on black": "white-on-black",
             "Black on white": "black-on-white",
-            "Material You": "material-you"
+            "Material You": "material-you",
+            "Lume": "lume"
           }
         },
         {
@@ -3511,10 +3512,11 @@
           "description": "The small icon TikTok's notifications show in the status bar. TikTok's note keeps it as it is. Hushfeed's H swaps it for a sharp H on every screen.",
           "required": false,
           "type": "kotlin.String",
-          "default": "tiktok",
+          "default": "lume",
           "values": {
             "TikTok's note": "tiktok",
-            "Hushfeed's H": "hushfeed"
+            "Hushfeed's H": "hushfeed",
+            "Lume": "lume"
           }
         },
         {

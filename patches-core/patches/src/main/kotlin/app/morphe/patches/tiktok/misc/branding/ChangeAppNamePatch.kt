@@ -29,14 +29,14 @@ val changeAppNamePatch = patch(
     description = "Shows a name you choose under the app icon, so the patched TikTok is easy " +
         "to tell apart from another copy. Type the name in this patch's options. Inside the app " +
         "it still says TikTok.",
-    default = false,
+    default = true,
 ) {
     category("Interface")
     compatibleWith(*AppCompatibilities.tiktokAndLite())
     dependsOn(buildDetailsPatch)
     val appName by stringOption(
         key = "appName",
-        default = "Hushfeed",
+        default = "Lume",
         title = "App name",
         description = "The name shown under the app icon, up to $MAX_APP_NAME characters.",
         required = true,

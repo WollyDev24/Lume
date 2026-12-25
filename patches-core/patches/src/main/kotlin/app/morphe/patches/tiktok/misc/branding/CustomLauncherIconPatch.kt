@@ -89,6 +89,7 @@ internal enum class IconStyle(val key: String, val label: String, val background
     WHITE_ON_BLACK("white-on-black", "White on black", "#ff000000", "#ffffffff"),
     BLACK_ON_WHITE("black-on-white", "Black on white", "#ffffffff", "#ff000000"),
     MATERIAL_YOU("material-you", "Material You", "@color/$ICON_BACKGROUND_COLOR", "@color/$ICON_GLYPH_COLOR"),
+    LUME("lume", "Lume", "#ffd6fff5", "#ff36645a"),
 }
 
 /**
@@ -113,7 +114,30 @@ internal const val STATUS_ICON = "status_icon_l"
 internal enum class NotificationIcon(val key: String, val label: String) {
     TIKTOK("tiktok", "TikTok's note"),
     HUSHFEED("hushfeed", "Hushfeed's H"),
+    LUME("lume", "Lume"),
 }
+
+internal const val LUME_FG_PATH =
+    "M331.874,156.84C356.912,132.368 393.105,123.112 426.818,132.56L657.108,197.096" +
+        "C690.821,206.544 716.934,233.26 725.608,267.18L784.862,498.884" +
+        "C793.537,532.804 783.456,568.777 758.418,593.249L587.384,760.417" +
+        "C562.345,784.89 526.152,794.146 492.438,784.698L262.149,720.162" +
+        "C228.436,710.715 202.324,683.998 193.649,650.077L134.394,418.373" +
+        "C125.72,384.453 135.801,348.482 160.84,324.009L331.874,156.84Z" +
+        "M460,267C353.961,267 268,352.962 268,459C268,565.039 353.961,651 460,651" +
+        "C566.038,651 652,565.039 652,459C652,352.962 566.038,267 460,267Z" +
+        "M460,311C541.738,311 608,377.262 608,459C608,540.738 541.738,607 460,607" +
+        "C378.262,607 312,540.738 312,459C312,377.262 378.262,311 460,311Z"
+
+internal const val LUME_STATUS_ICON =
+    "<vector xmlns:android=\"http://schemas.android.com/apk/res/android\"\n" +
+        "    android:width=\"24dp\" android:height=\"24dp\"\n" +
+        "    android:viewportWidth=\"919\" android:viewportHeight=\"919\">\n" +
+        "    <group android:pivotX=\"459.5\" android:pivotY=\"459.5\" android:scaleX=\"0.86\" android:scaleY=\"0.86\">\n" +
+        "        <path android:fillColor=\"#ffffffff\" android:fillType=\"evenOdd\"\n" +
+        "            android:pathData=\"$LUME_FG_PATH\" />\n" +
+        "    </group>\n" +
+        "</vector>\n"
 
 /**
  * Hushfeed's H as a status bar icon, white on clear inside the 20dp middle a status bar icon
@@ -134,14 +158,14 @@ val customLauncherIconPatch = patch(
         "wallpaper's color on Android 13 and up. The options can also make it black, plain, " +
         "Material You, any background color or your own picture, and put Hushfeed's H in the " +
         "status bar. Only patching again without it puts the old icons back.",
-    default = false,
+    default = true,
 ) {
     category("Interface")
     compatibleWith(*AppCompatibilities.tiktok())
     dependsOn(buildDetailsPatch)
     val style by stringOption(
         key = "iconStyle",
-        default = IconStyle.TIKTOK.key,
+        default = IconStyle.LUME.key,
         values = IconStyle.entries.associate { it.label to it.key },
         title = "Icon style",
         description = "TikTok colors keeps the icon as it is. Black background puts TikTok's note " +
@@ -173,7 +197,7 @@ val customLauncherIconPatch = patch(
     )
     val notification by stringOption(
         key = "notificationIcon",
-        default = NotificationIcon.TIKTOK.key,
+        default = NotificationIcon.LUME.key,
         values = NotificationIcon.entries.associate { it.label to it.key },
         title = "Notification icon",
         description = "The small icon TikTok's notifications show in the status bar. TikTok's " +
@@ -278,6 +302,9 @@ val customLauncherIconPatch = patch(
             // itself stays byte for byte, so only a configuration is added.
             res.resolve("drawable-anydpi/$STATUS_ICON.xml").apply { parentFile.mkdirs() }
                 .writeText(HUSHFEED_STATUS_ICON, Charsets.UTF_8)
+        } else if (statusIcon == NotificationIcon.LUME) {
+            res.resolve("drawable-anydpi/$STATUS_ICON.xml").apply { parentFile.mkdirs() }
+                .writeText(LUME_STATUS_ICON, Charsets.UTF_8)
         }
         BuildDetails.applied(resourceFile(BUILD_DETAILS_ASSET), "customLauncherIcon")
         releaseResourceTable()
@@ -646,6 +673,22 @@ internal fun restyleAdaptiveIcon(
 ): Boolean {
     val root = icon.documentElement
     if (root?.tagName != ADAPTIVE_ICON) throw PatchException("Custom launcher icon: the icon isn't an adaptive icon.")
+    if (style == IconStyle.LUME && picture == null) {
+        val bgLayer = root.layer("background") ?: throw PatchException("Custom launcher icon: the icon has no background layer.")
+        val fgLayer = root.layer("foreground") ?: throw PatchException("Custom launcher icon: the icon has no foreground layer.")
+        bgLayer.drawInline(lumeBackgroundVector(icon, background ?: style.background!!))
+        fgLayer.drawInline(lumeForegroundVector(icon, style.glyph!!))
+        val monoVec = lumeForegroundVector(icon, "#ffffffff")
+        val existingMono = root.layer(MONOCHROME)
+        if (existingMono != null) {
+            existingMono.drawInline(monoVec)
+        } else {
+            val monochrome = icon.createElement(MONOCHROME)
+            monochrome.appendChild(monoVec)
+            root.appendChild(monochrome)
+        }
+        return true
+    }
     val note = if (picture == null) glyphVector(icon, layers.foreground, GLYPH_FILL) else null
     background?.let { color ->
         val chosen = if (color == style.background) "\"${style.label}\" style" else "background color $color"
@@ -672,6 +715,44 @@ internal fun restyleAdaptiveIcon(
     monochrome.appendChild(note!!)
     root.appendChild(monochrome)
     return true
+}
+
+private fun lumeBackgroundVector(target: Document, color: String): Element {
+    val vector = target.createElement("vector").apply {
+        setAttribute("android:width", "108dp")
+        setAttribute("android:height", "108dp")
+        setAttribute("android:viewportWidth", "919")
+        setAttribute("android:viewportHeight", "919")
+    }
+    val path = target.createElement("path").apply {
+        setAttribute(FILL_COLOR, color)
+        setAttribute(PATH_DATA, "M0,0h919v919h-919z")
+    }
+    vector.appendChild(path)
+    return vector
+}
+
+private fun lumeForegroundVector(target: Document, color: String): Element {
+    val vector = target.createElement("vector").apply {
+        setAttribute("android:width", "108dp")
+        setAttribute("android:height", "108dp")
+        setAttribute("android:viewportWidth", "919")
+        setAttribute("android:viewportHeight", "919")
+    }
+    val group = target.createElement("group").apply {
+        setAttribute("android:pivotX", "459.5")
+        setAttribute("android:pivotY", "459.5")
+        setAttribute("android:scaleX", "0.82")
+        setAttribute("android:scaleY", "0.82")
+    }
+    val path = target.createElement("path").apply {
+        setAttribute(FILL_COLOR, color)
+        setAttribute("android:fillType", "evenOdd")
+        setAttribute(PATH_DATA, LUME_FG_PATH)
+    }
+    group.appendChild(path)
+    vector.appendChild(group)
+    return vector
 }
 
 /** A copy of [vector] in [target] with every path filled with [color]. */
