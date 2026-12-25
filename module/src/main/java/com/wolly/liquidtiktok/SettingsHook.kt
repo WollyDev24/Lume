@@ -394,6 +394,8 @@ object SettingsHook {
                     },
                     onBackClick = { dismissOverlay() },
                     useDrawablePreview = false,
+                    previewTabIcons = { MainHook.cachedTabIcons() },
+                    previewProfileAvatar = { MainHook.cachedProfileAvatar() },
                     onRegisterBackHandler = { handler ->
                         activeBackHandler = handler
                     }

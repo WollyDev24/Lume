@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -207,6 +208,8 @@ internal fun LiquidSettingsScreen(
     onConfigChange: (LiquidConfig) -> Unit,
     onBackClick: (() -> Unit)? = null,
     useDrawablePreview: Boolean = true,
+    previewTabIcons: () -> List<Bitmap?> = { emptyList() },
+    previewProfileAvatar: () -> Bitmap? = { null },
     @Suppress("UNUSED_PARAMETER")
     onOpenHushfeed: (() -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean) -> Unit)? = null
@@ -622,6 +625,8 @@ internal fun LiquidSettingsScreen(
                                 dark = dark,
                                 config = config,
                                 useDrawablePreview = useDrawablePreview,
+                                previewTabIcons = previewTabIcons,
+                                previewProfileAvatar = previewProfileAvatar,
                                 onBack = null,
                                 onUpdateConfig = ::updateConfig,
                                 onOpenChoice = { choiceDialog = it }
@@ -650,6 +655,8 @@ internal fun LiquidSettingsScreen(
                                 dark = dark,
                                 config = config,
                                 useDrawablePreview = useDrawablePreview,
+                                previewTabIcons = previewTabIcons,
+                                previewProfileAvatar = previewProfileAvatar,
                                 onBack = null,
                                 onUpdateConfig = ::updateConfig,
                                 onOpenChoice = { choiceDialog = it }
@@ -713,6 +720,8 @@ internal fun LiquidSettingsScreen(
                         dark = dark,
                         config = config,
                         useDrawablePreview = useDrawablePreview,
+                        previewTabIcons = previewTabIcons,
+                        previewProfileAvatar = previewProfileAvatar,
                         onBack = { currentPage = LumePage.Home },
                         onUpdateConfig = ::updateConfig,
                         onOpenChoice = { choiceDialog = it }
@@ -969,6 +978,8 @@ private fun LumeLiquidGlassScreen(
     dark: Boolean,
     config: LiquidConfig,
     useDrawablePreview: Boolean,
+    previewTabIcons: () -> List<Bitmap?> = { emptyList() },
+    previewProfileAvatar: () -> Bitmap? = { null },
     onBack: (() -> Unit)?,
     onUpdateConfig: ((LiquidConfig) -> LiquidConfig) -> Unit,
     onOpenChoice: (ChoiceDialogState) -> Unit
@@ -1072,6 +1083,8 @@ private fun LumeLiquidGlassScreen(
                 }
                 LiquidTikTokBar(
                     externalBackdrop = previewBackdrop,
+                    tabIcons = previewTabIcons,
+                    profileAvatar = previewProfileAvatar,
                     selectedTabIndex = { previewTab },
                     onTabSelected = { previewTab = it },
                     isDarkTheme = { dark },

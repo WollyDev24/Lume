@@ -88,6 +88,14 @@ class MainHook : IXposedHookLoadPackage {
         private var activeTopPopupWindow: PopupWindow? = null
         private var activeSeekPopupWindow: PopupWindow? = null
         private var activeMainDecorView: WeakReference<View>? = null
+        private val cachedTabBitmaps = mutableStateListOf<Bitmap?>(null, null, null, null, null)
+        private val cachedProfileAvatarBitmap = mutableStateOf<Bitmap?>(null)
+
+        fun cachedTabIcons(): List<Bitmap?> = cachedTabBitmaps.map { bmp ->
+            if (bmp != null && !bmp.isRecycled) bmp else null
+        }
+
+        fun cachedProfileAvatar(): Bitmap? = cachedProfileAvatarBitmap.value?.takeIf { !it.isRecycled }
         private val stoppedActivities = java.util.Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
         private val focusedAppActivities = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(WeakHashMap<Activity, Boolean>()))
         private val focusedAppDialogs = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(WeakHashMap<android.app.Dialog, Boolean>()))
@@ -856,6 +864,7 @@ class MainHook : IXposedHookLoadPackage {
                     if (avatarCacheFile.exists()) android.graphics.BitmapFactory.decodeFile(avatarCacheFile.absolutePath) else null
                 } catch (_: Throwable) { null }
             )
+            cachedProfileAvatarBitmap.value = profileAvatarBitmap.value
             var lastAvatarDrawable: Drawable? = null
             var lastAvatarCheckTime = 0L
             val bq4Id = getId("bq4")
@@ -1671,6 +1680,7 @@ class MainHook : IXposedHookLoadPackage {
                                     val bmp = centerBitmapContent(rawBmp)
                                     if (tabBitmaps[i] != bmp) {
                                         tabBitmaps[i] = bmp
+                                        cachedTabBitmaps[i] = bmp
                                     }
                                 } catch (e: Throwable) {
                                     Log.e(TAG, "Failed to capture tab $i icon", e)
@@ -2006,6 +2016,7 @@ class MainHook : IXposedHookLoadPackage {
                                         c.scale(128f / iv.width, 128f / iv.height)
                                         iv.draw(c)
                                         profileAvatarBitmap.value = outBmp
+                                        cachedProfileAvatarBitmap.value = outBmp
                                         Thread {
                                             try {
                                                 java.io.FileOutputStream(avatarCacheFile).use { fos ->
