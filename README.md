@@ -5,57 +5,53 @@
 <h1 align="center">Lume</h1>
 
 <p align="center">
-  Liquid Glass UI, tablet &amp; DeX split-pane layouts, and self-contained TikTok patches — available both as a <strong>non-root patched APK</strong> (via LSPatch) and as a <strong>root Xposed / LSPosed module</strong>.
+  A redesigned TikTok experience for Android with frosted <strong>Liquid Glass</strong> menus, tablet split-screen layouts, and built-in ad &amp; privacy tweaks.
+</p>
+
+<p align="center">
+  <a href="https://github.com/WollyDev24/Lume/releases"><strong>Download from Releases</strong></a>
 </p>
 
 ---
 
-## Features
+## What It Does
 
-### Liquid Glass UI
-- **Floating Navigation Bar & Tablet Side Rail**
-  - Real-time backdrop blur, lens refraction, chromatic aberration, and elastic mercury stretch transitions.
-  - Adaptive orientation: bottom pill bar on phones, vertical side rail (`Auto`, `Left`, `Right`, or `Bottom`) on tablets and DeX.
-  - Stays visible behind the Quick Panel and unfocused desktop windows.
-  - `0.5×` hardware-downscaled `PixelCopy` with direct zero-copy fast path (when no `SurfaceView` intersects) and `SurfaceView` video layer compositing for responsive blur while scrolling.
-  - Native TikTok icon extraction, profile photo avatar support, haptic ticks, configurable notification badge modes (*Intro → Dot*, *Counter*, *Dot*), and Home tab re-tap refresh guard.
-- **Liquid Glass Top Feed Bar**
-  - Matching frosted glass capsules behind *Following* / *For You* and the *Search* button.
-- **Liquid Glass Video Seekbar**
-  - Minimal resting track that expands into a refractive glass droplet while scrubbing.
-
-### Tablet & DeX Optimizations
-- **Split-Pane Profile Layout**
-  - Left pane: profile info, top-anchored radial-fade banner, toolbar buttons, fading Highlights strip, and a horizontal sidebar tab rail synced live with TikTok's profile tabs.
-  - Right pane: clean, full-height video grid with dead top spacing removed.
-- **Adaptive Launcher Icon**
-  - Custom `Lume` vector icons with `BG`, `FG`, and `Mono` layers for Android themed icons.
-
-### Material You Expressive Settings UI
-- Opens right inside TikTok via the **`Lume ›`** entry in *Settings and privacy* (no separate app or duplicate settings row).
-- **Responsive 2-Pane Split Layout** on screens `≥ 720dp` with an interactive **draggable resize handle** (persisted ratio, double-tap to reset).
-- **Right-Pane Material You Dialogs** (`Choice`, `Checklist`, `Text/Number Input`, `Backup Export/Import`, `Confirm`) keep the left sidebar visible and usable.
-- **Unified Live Search** across Liquid Glass options and all bundled patch categories.
-- **Native JSON Backup & Restore** (*Data & Diagnostics → Backup & Restore*) with Export (Copy/Share), Import (Paste & validate), Undo Last Restore, and Reset All Patch Settings.
-- **About Tab** displaying app/build info, host TikTok version, and open-source credits.
-
-### Self-Contained Bundled Patches (`patches-core/`)
-- Feed filtering, ad & sponsored post removal, downloads, playback controls, privacy guards, region/SIM options, comments, inbox, share tools, interface tweaks, screen time, and diagnostics — bundled directly in this repository with no external repo required.
-- The legacy competing glass navigation bar has been removed so Lume's Liquid Glass bar is the single navigation UI.
+- **Liquid Glass Look** — Replaces TikTok's bottom bar, top feed tabs (*Following* / *For You* & Search), and video progress bar with smooth, frosted glass that softly blurs whatever is playing behind it.
+- **Built for Tablets & Samsung DeX** — Moves the navigation bar to a sleek side rail (Auto, Left, Right, or Bottom) and splits your profile page into two clean halves: your info, fading banner, highlights, and tabs on the left, with your full-height video grid on the right.
+- **Cleaner, Smarter TikTok** — Hide ads and sponsored posts, download videos, control playback, protect your privacy, customize your feed, and more — all included out of the box.
+- **Easy In-App Settings** — Everything lives inside TikTok under **Settings and privacy → Lume**. Search any setting instantly, use the resizable split-screen layout on larger screens, and back up or restore your preferences in one tap.
 
 ---
 
-## Requirements
+## How to Download & Install
 
-- **Android**: 7.0+ (`minSdk 24`)
-- **Host App**: TikTok (`com.zhiliaoapp.musically` or `com.ss.android.ugc.trill`)
-- **Build Environment**: JDK 17+ / Android SDK (for building from source via `patch.sh`)
-- **Root flavor only**: Rooted device with **LSPosed** (API 82+)
+Grab the latest build from the **[Releases page](https://github.com/WollyDev24/Lume/releases)**. Works on **Android 7.0 and newer**.
+
+### For Most People (No Root Required)
+
+1. Uninstall the Play Store version of TikTok first *(Android requires this because the app signature is different)*.
+2. Download the latest **non-root** `.apk` from [Releases](https://github.com/WollyDev24/Lume/releases) and tap it to install.
+3. Open TikTok → **Profile** → **Menu (`☰`)** → **Settings and privacy** → **Lume**.
+
+### For Rooted Phones & Tablets (LSPosed)
+
+1. Download the **root-xposed** `.apk` from [Releases](https://github.com/WollyDev24/Lume/releases) and install it.
+2. Open **LSPosed Manager**, enable **Lume**, and select **TikTok**.
+3. Force-close TikTok and open it again.
 
 ---
 
-## Building with `patch.sh`
+<details>
+<summary><strong>Building from source (Developers)</strong></summary>
 
+<br />
+
+#### Requirements
+- JDK 17+ and Android SDK
+- Host app: TikTok (`com.zhiliaoapp.musically` or `com.ss.android.ugc.trill`)
+- Root flavor only: rooted device with **LSPosed** (API 82+)
+
+#### Using `patch.sh`
 Run from the repository root:
 
 ```bash
@@ -88,31 +84,15 @@ For quick root debug builds:
 ./gradlew :module:assembleRootDebug
 ```
 
----
-
-## Installation
-
-### Non-Root (Patched APK)
-1. Build with `./patch.sh <path-to-tiktok.apk>`.
-2. Install the output APK from `dist/` (note: switching from an official Play Store APK requires uninstalling it first due to signature differences).
-3. Open TikTok → **Profile** → **Menu** → **Settings and privacy** → **`Lume ›`**.
-
-### Root (LSPosed / Xposed)
-1. Build with `./patch.sh --root` (or `./gradlew :module:assembleRootDebug`) and install the APK.
-2. Open **LSPosed Manager** → **Modules** → enable **Lume** and check **TikTok** in its scope.
-3. Force-stop TikTok and reopen it.
-4. Customize live from the **Lume** launcher app or inside TikTok's *Settings and privacy*.
-
----
-
-## Project Structure
-
+#### Project Structure
 - `module/` — Lume Xposed/embedded module (`MainHook`, `LiquidTikTokBar`, `LiquidConfig`, `ProfileSplitHook`, `SettingsHook`, `SettingsActivity`, `LumePatchStore`)
 - `patches-core/` — Self-contained bundled TikTok patches and extensions (includes `LumePatches.java` facade)
 - `backdrop/` — Liquid Glass Compose backdrop rendering library (from AndroidLiquidGlass)
 - `icons/` — Source vector icons (`Lume Full.svg`, `Lume BG.svg`, `Lume FG.svg`, `Lume Mono.svg`)
 - `patch.sh` — Unified build & patch script for non-root, glass-only, and root flavors
 - `app/` — Upstream sample/catalog components
+
+</details>
 
 ---
 
@@ -121,4 +101,4 @@ For quick root debug builds:
 - Liquid Glass rendering powered by [Kyant0/AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass).
 - Bundled patch suite & extensions derived from [SysAdminDoc/hushfeed](https://github.com/SysAdminDoc/hushfeed) (GPL-3.0).
 - Non-root APK embedding powered by [JingMatrix/LSPatch](https://github.com/JingMatrix/LSPatch) and [MorpheApp](https://github.com/MorpheApp).
-- Repository licensed under the [Apache License 2.0](LICENSE) (see `patches-core/LICENSE` for GPL-3.0 terms covering bundled patches).
+- Repository licensed under the [Apache License 2.0](LICENSE) (see [patches-core/LICENSE](patches-core/LICENSE) for GPL-3.0 terms covering bundled patches).
