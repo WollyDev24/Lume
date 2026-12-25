@@ -75,5 +75,5 @@ adb logcat -d -s LiquidTikTok
    - `seekPopupWindow` is pass-through (`isTouchable = false`); `decorView.dispatchTouchEvent` tracks `ACTION_DOWN` / `ACTION_MOVE` / `ACTION_UP` / `ACTION_CANCEL` around `video_seek_bar` screen bounds so parent gesture interception does not prematurely end the dragging state.
 
 4. **Git Hygiene**
-   - `origin` points to `https://github.com/WollyDev24/LiquidTikTok` (`main`); `upstream` points to `https://github.com/Kyant0/AndroidLiquidGlass`.
+   - `origin` points to `https://github.com/WollyDev24/Lume` (`main`); `upstream` points to `https://github.com/Kyant0/AndroidLiquidGlass`.
    - Do not commit `.apk` binaries, `build/` outputs, or `local.properties`.

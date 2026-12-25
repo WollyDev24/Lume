@@ -943,7 +943,7 @@ private fun LumeHomeScreen(
                     value = "GitHub",
                     index = 0,
                     count = linkCount,
-                    onClick = { onOpenUrl("https://github.com/WollyDev24/LiquidTikTok") }
+                    onClick = { onOpenUrl("https://github.com/WollyDev24/Lume") }
                 )
                 if (hasHushfeed) {
                     LumeLinkRow(
@@ -2293,7 +2293,7 @@ private fun LumeAboutScreen(
             // Credits & Open Source
             LumeSectionHeader("Credits & Open Source", palette)
             val credits = listOf(
-                Triple("Lume", "GitHub", "https://github.com/WollyDev24/LiquidTikTok"),
+                Triple("Lume", "GitHub", "https://github.com/WollyDev24/Lume"),
                 Triple("AndroidLiquidGlass", "GitHub", "https://github.com/Kyant0/AndroidLiquidGlass"),
                 Triple("Hushfeed", "GitHub", "https://github.com/SysAdminDoc/hushfeed"),
                 Triple("LSPatch", "GitHub", "https://github.com/JingMatrix/LSPatch")
